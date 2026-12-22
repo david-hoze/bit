@@ -7,33 +7,31 @@ module Bit.CDC.Reassemble
   ) where
 
 import qualified Data.ByteString as BS
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import Control.Monad (when)
+import Data.Foldable (traverse_)
+import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
+import System.IO (IOMode(WriteMode), withBinaryFile)
 
 import Bit.CAS (casBlobPath)
+import Bit.CDC.Store (hasAllChunksInCas)
 import Bit.CDC.Types (ChunkRef(..), ChunkManifest(..))
-import Bit.Config.Metadata (hashFileBytes)
+import Bit.Config.Metadata (hashFileLike)
 import Bit.Types (hashToText)
 
--- | Reassemble a file from chunks in CAS. Reads each chunk blob in order
--- and concatenates them to the destination path.
--- Returns False if any chunk is missing from CAS.
+-- | Reassemble a file from chunks in CAS. Appends each chunk blob in order to
+-- the destination path, holding one chunk in memory at a time.
+-- Returns False, leaving the destination untouched, if any chunk is missing
+-- from CAS.
 reassembleFile :: FilePath -> ChunkManifest -> FilePath -> IO Bool
 reassembleFile casDir manifest destPath = do
-  createDirectoryIfMissing True (takeDirectory destPath)
-  go (cmChunks manifest) []
-  where
-    go [] acc = do
-      BS.writeFile destPath (BS.concat (reverse acc))
-      pure True
-    go (cr:crs) acc = do
-      let chunkPath = casBlobPath casDir (crHash cr)
-      exists <- doesFileExist chunkPath
-      if not exists
-        then pure False
-        else do
-          content <- BS.readFile chunkPath
-          go crs (content : acc)
+  complete <- hasAllChunksInCas casDir manifest
+  when complete $ do
+    createDirectoryIfMissing True (takeDirectory destPath)
+    withBinaryFile destPath WriteMode $ \h ->
+      traverse_ (\cr -> BS.readFile (casBlobPath casDir (crHash cr)) >>= BS.hPut h)
+                (cmChunks manifest)
+  pure complete
 
 -- | Reassemble and verify that the result matches the expected file hash.
 verifyReassembledFile :: FilePath -> ChunkManifest -> FilePath -> IO Bool
@@ -42,6 +40,5 @@ verifyReassembledFile casDir manifest destPath = do
   if not ok
     then pure False
     else do
-      content <- BS.readFile destPath
-      let actualHash = hashFileBytes content
+      actualHash <- hashFileLike (cmFileHash manifest) destPath
       pure (hashToText actualHash == hashToText (cmFileHash manifest))

@@ -28,12 +28,12 @@ module Bit.Scan.Verify
 
 import Bit.Types (Hash(..), HashAlgo(..), Path(..), FileEntry(..), EntryKind(..), ContentType(..), syncHash, hashToText)
 import Bit.Utils (filterOutBitPaths, toPosix)
+import qualified Bit.IO.Platform as Platform
 import Bit.IO.Concurrency (Concurrency(..), runConcurrently, ioConcurrency)
 import System.FilePath ((</>), makeRelative, normalise, takeDirectory)
 import System.Directory (doesFileExist, listDirectory, doesDirectoryExist, removeFile, createDirectoryIfMissing, removeDirectoryRecursive, getPermissions, setPermissions, setOwnerWritable)
 import Data.List (isPrefixOf, partition)
 import Data.Maybe (maybeToList, isJust)
-import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Bit.Git.Run as Git
 import Bit.Config.Metadata (MetaContent(..), parseMetadata, parseMetadataFile, hashFile, hashFileLike, serializeMetadata)
@@ -300,7 +300,7 @@ findIssuesFromScan root entries = do
                       as']
             (BinaryEntry _ eh es, TextEntry _) -> do
                 actualHash <- hashFileLike eh fsPath
-                actualSize <- fromIntegral . BS.length <$> BS.readFile fsPath
+                actualSize <- Platform.getFileSize fsPath
                 pure [HashMismatch (Path relPath)
                         (T.unpack (hashToText eh))
                         (T.unpack (hashToText actualHash))
@@ -314,7 +314,7 @@ findIssuesFromScan root entries = do
 
     reportTextMismatch fsPath relPath = do
       actualHash <- hashFile fsPath
-      actualSize <- fromIntegral . BS.length <$> BS.readFile fsPath
+      actualSize <- Platform.getFileSize fsPath
       pure [HashMismatch (Path relPath)
               "(committed)"
               (T.unpack (hashToText actualHash))
@@ -358,7 +358,7 @@ verifyFiles root filePaths = do
               -- Binary file: compare hash, recomputing with the stored algorithm
               -- so a repo migrated to BLAKE3 verifies like-for-like.
               actualHash <- hashFileLike (metaHash mc) workPath
-              actualSize <- fromIntegral . BS.length <$> BS.readFile workPath
+              actualSize <- Platform.getFileSize workPath
               if actualHash == metaHash mc && actualSize == metaSize mc
                 then pure []
                 else pure [HashMismatch (Path relPath)
@@ -441,7 +441,7 @@ verifyRemote cwd remote mCounter concurrency = do
     case fetchResult of
       Transport.CopySuccess -> do
         createDirectoryIfMissing True (takeDirectory fetchedPath)
-        BS.readFile localDest >>= BS.writeFile fetchedPath
+        Platform.copyFile localDest fetchedPath
         when (localDest /= fetchedPath) $ safeRemove localDest
       _ -> do
         hPutStrLn stderr "Error: Could not fetch remote bundle."

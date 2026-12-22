@@ -12,11 +12,10 @@ module Bit.CAS
 
 import System.FilePath ((</>), takeDirectory)
 import System.Directory (doesFileExist, createDirectoryIfMissing)
-import qualified Data.ByteString as BS
 import qualified Data.Text as T
 
 import Bit.Types (Hash(..), HashAlgo(..), hashToText)
-import Bit.Utils (atomicWriteFile)
+import Bit.Utils (atomicCopyFile)
 
 -- | Path to a blob in CAS: casDir/prefix/hex (spec: blob filename is the content hash, plain hex).
 -- Hash format is "<algo>:hex" (e.g. "md5:..." or "blake3:..."); we strip any
@@ -40,8 +39,7 @@ writeBlobToCas :: FilePath -> FilePath -> Hash 'MD5 -> IO ()
 writeBlobToCas sourcePath casDir h = do
   let dest = casBlobPath casDir h
   createDirectoryIfMissing True (takeDirectory dest)
-  content <- BS.readFile sourcePath
-  atomicWriteFile dest content
+  atomicCopyFile sourcePath dest
 
 -- | Check whether CAS contains a blob for the given hash.
 hasBlobInCas :: FilePath -> Hash 'MD5 -> IO Bool
@@ -56,6 +54,5 @@ copyBlobFromCasTo casDir h destPath = do
     then pure False
     else do
       createDirectoryIfMissing True (takeDirectory destPath)
-      content <- BS.readFile src
-      atomicWriteFile destPath content
+      atomicCopyFile src destPath
       pure True

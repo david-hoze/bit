@@ -7,8 +7,10 @@ module Bit.CDC.Store
   ) where
 
 import qualified Data.ByteString as BS
+import Data.Foldable (traverse_)
 import System.Directory (doesFileExist, createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
+import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hFileSize, hSeek, withBinaryFile)
 
 import Bit.CAS (casBlobPath)
 import Bit.CDC.Types (ChunkConfig, Chunk(..), ChunkRef(..), ChunkManifest(..))
@@ -23,20 +25,19 @@ import Bit.Utils (atomicWriteFile)
 writeChunkedBlobToCas :: FilePath -> FilePath -> ChunkConfig -> Hash 'MD5 -> IO ()
 writeChunkedBlobToCas sourcePath casDir cfg fileHash = do
   chunks <- chunkFile cfg sourcePath
-  -- Read the source file to extract chunk data
-  content <- BS.readFile sourcePath
-  let fileSize = fromIntegral (BS.length content)
-  -- Write each chunk blob to CAS
-  mapM_ (writeChunk content) chunks
+  -- Write each chunk blob to CAS, reading one chunk at a time so memory stays
+  -- bounded by the chunk size, not the file size
+  fileSize <- withBinaryFile sourcePath ReadMode $ \h -> do
+    traverse_ (writeChunk h) chunks
+    fromIntegral <$> hFileSize h
   -- Write manifest
   let manifest = buildManifest fileHash fileSize chunks
   writeManifestToCas casDir fileHash manifest
   where
-    writeChunk content chunk = do
-      let off  = fromIntegral (chunkOffset chunk)
-          len  = chunkLength chunk
-          cbs  = BS.take len (BS.drop off content)
-          dest = casBlobPath casDir (chunkHash chunk)
+    writeChunk h chunk = do
+      let dest = casBlobPath casDir (chunkHash chunk)
+      hSeek h AbsoluteSeek (fromIntegral (chunkOffset chunk))
+      cbs <- BS.hGet h (chunkLength chunk)
       createDirectoryIfMissing True (takeDirectory dest)
       atomicWriteFile dest cbs
 
