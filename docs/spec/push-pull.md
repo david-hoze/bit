@@ -143,7 +143,7 @@ PushSeam:
 
 Everything else is shared: `classifyRemoteState`, `syncRemoteFiles`, ancestry checks, `--force`/`--force-with-lease`, verification.
 
-**Cloud seam** (`mkCloudSeam`): Downloads/uploads git bundles via rclone. Bundles stored per-remote. For both layouts, file sync uploads into CAS. For full-layout, additionally syncs readable paths.
+**Cloud seam** (`mkCloudSeam`): Downloads/uploads git bundles via rclone. Bundles stored per-remote. For both layouts, file sync uploads blobs present in the local CAS (solid mode) into the remote CAS. For full-layout, additionally syncs readable paths.
 
 **Filesystem seam** (`mkFilesystemSeam`): Uses native git fetch/pull. Metadata pushed via `git pull --ff-only` at the remote side.
 

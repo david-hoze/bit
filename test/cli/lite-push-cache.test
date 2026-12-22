@@ -1,0 +1,91 @@
+# =============================================================================
+# Lite Push Cache - a lite-mode push must not claim blobs are in the remote CAS
+#
+# Lite mode uploads no CAS blobs. If its push recorded them in the pushed-blobs
+# cache anyway, a later solid-mode push would skip them as "already on remote"
+# and the remote CAS would never get them.
+#
+# Covers:
+# - lite push copies the file but records no blob and prints no CAS line
+# - after switching to solid, the same content is uploaded to the remote CAS
+# - an unmarked cache written by an older bit is ignored
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_litecache test/cli/output/work_litecache.old test/cli/output/remote_litecache 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: LITE PUSH
+# ======================================================================
+
+mkdir -p test/cli/output/work_litecache test/cli/output/remote_litecache && cd test/cli/output/work_litecache && bit init
+<<<
+>>> /.*[Ii]nitialized.*/
+>>>= 0
+
+cd test/cli/output/work_litecache && head -c 4096 /dev/zero > x.bin && bit add x.bin && bit commit -m "One" && bit remote add origin ../remote_litecache
+<<<
+>>> /Remote.*added/
+>>>= 0
+
+# ---- The readable copy is announced; no CAS upload or query is ----
+cd test/cli/output/work_litecache && bit push -u origin > ../work_litecache.old 2>&1; grep -E "CAS|blob cache|^Copying|Push complete" ../work_litecache.old
+<<<
+>>>
+Copying 1 file(s) to origin...
+Push complete.
+>>>= 0
+
+cmp test/cli/output/work_litecache/x.bin test/cli/output/remote_litecache/x.bin && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ---- The file's hash is not recorded as pushed ----
+cd test/cli/output/work_litecache && grep -rqs 620f0b67a91f7f74151bc5be745b7110 .bit/cache/pushed-blobs && echo recorded || echo not-recorded
+<<<
+>>>
+not-recorded
+>>>= 0
+
+# ======================================================================
+# SECTION 2: SWITCH TO SOLID - same content must reach the remote CAS
+# ======================================================================
+
+# ---- Plant the false cache that bit v0.1.2 and older left behind ----
+cd test/cli/output/work_litecache && mkdir -p .bit/cache/pushed-blobs && echo md5:620f0b67a91f7f74151bc5be745b7110 > .bit/cache/pushed-blobs/origin && bit config core.mode solid
+<<<
+>>> /Mode set to solid/
+>>>= 0
+
+cd test/cli/output/work_litecache && cp x.bin y.bin && bit add y.bin && bit commit -m "Two" && bit push
+<<<
+>>> /Querying remote CAS for dedup/
+>>>= 0
+
+test -f test/cli/output/remote_litecache/cas/62/620f0b67a91f7f74151bc5be745b7110 && echo in-remote-cas
+<<<
+>>>
+in-remote-cas
+>>>= 0
+
+# ---- Now that it is really there, it is recorded and skipped ----
+cd test/cli/output/work_litecache && cp x.bin z.bin && bit add z.bin && bit commit -m "Three" && bit push
+<<<
+>>> /Uploading 0 file\(s\) to CAS \(1 already on remote\)/
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_litecache test/cli/output/work_litecache.old test/cli/output/remote_litecache 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
