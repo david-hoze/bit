@@ -16,6 +16,7 @@ module Bit.IO.AtomicWrite
   ( -- * Atomic file writes
     atomicWriteFile
   , atomicWriteFileStr
+  , atomicCopyFile
   , atomicWriteFileWithLock
   
     -- * Directory locking (for coordinated concurrent writes)
@@ -30,13 +31,13 @@ module Bit.IO.AtomicWrite
   ) where
 
 import System.Directory (renameFile, removeFile)
-import System.IO (openTempFile, hClose)
+import System.IO (Handle, IOMode(ReadMode), hClose, openTempFile, withBinaryFile)
 import System.FilePath (takeDirectory, (</>))
 import qualified Data.ByteString as BS
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text (pack)
 import Control.Exception (bracketOnError, catch, IOException, try)
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar, modifyMVar)
 import qualified Data.Map.Strict as Map
@@ -49,7 +50,22 @@ import qualified Data.Map.Strict as Map
 -- Uses bracketOnError to clean up temp file if an exception occurs.
 -- On Windows, retries the rename a few times if the target is locked.
 atomicWriteFile :: FilePath -> BS.ByteString -> IO ()
-atomicWriteFile target content = do
+atomicWriteFile target content = atomicWriteWith target (`BS.hPut` content)
+
+-- | Copy a file to target atomically, in constant memory (64KB chunks), so
+-- files larger than RAM copy correctly.
+atomicCopyFile :: FilePath -> FilePath -> IO ()
+atomicCopyFile source target =
+  withBinaryFile source ReadMode $ \src ->
+    atomicWriteWith target $ \dst -> do
+      let loop = do
+            chunk <- BS.hGet src 65536
+            unless (BS.null chunk) $ BS.hPut dst chunk >> loop
+      loop
+
+-- | Run a writer against a temp file next to target, then rename it into place.
+atomicWriteWith :: FilePath -> (Handle -> IO ()) -> IO ()
+atomicWriteWith target write = do
   let tempDir = takeDirectory target
   bracketOnError
     (openTempFile tempDir ".bit-tmp")
@@ -57,7 +73,7 @@ atomicWriteFile target content = do
         hClose handle
         removeFile tempPath `catch` \(_ :: IOException) -> pure ())
     (\(tempPath, handle) -> do
-        BS.hPut handle content
+        write handle
         hClose handle
         -- Small delay to ensure handle is fully released on Windows
         threadDelay 10000  -- 10ms

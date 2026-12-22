@@ -19,6 +19,7 @@ module Bit.Utils
     -- * Atomic file writes (re-exported from Bit.IO.AtomicWrite)
   , atomicWriteFile
   , atomicWriteFileStr
+  , atomicCopyFile
   , atomicWriteFileWithLock
   
     -- * Directory locking (re-exported from Bit.IO.AtomicWrite)
@@ -37,6 +38,7 @@ import Bit.Types (FileEntry(..), Path(unPath))
 import Bit.IO.AtomicWrite
     ( atomicWriteFile
     , atomicWriteFileStr
+    , atomicCopyFile
     , atomicWriteFileWithLock
     , DirWriteLock
     , newDirWriteLock

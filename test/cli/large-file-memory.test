@@ -1,0 +1,129 @@
+# =============================================================================
+# Large File Memory - file contents are streamed, never held whole in memory
+#
+# Every bit command under test runs with its heap capped below the size of the
+# file it handles (+RTS -M48m against an 80 MB file), so reading the file whole
+# aborts with "Heap exhausted" instead of passing unnoticed.
+#
+# Covers:
+# - push to a filesystem remote (proof-of-possession check)
+# - verify of a changed file (mismatch report)
+# - solid mode add + restore, whole-blob CAS and CDC chunks
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_bigmem_lite test/cli/output/work_bigmem_solid test/cli/output/work_bigmem_solid.orig test/cli/output/work_bigmem_cdc test/cli/output/bigmem_remote 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: LITE MODE - push and verify
+# ======================================================================
+
+mkdir -p test/cli/output/work_bigmem_lite test/cli/output/bigmem_remote && cd test/cli/output/work_bigmem_lite && bit init
+<<<
+>>> /.*[Ii]nitialized.*/
+>>>= 0
+
+cd test/cli/output/work_bigmem_lite && head -c 80M /dev/urandom > big.bin && bit add big.bin && bit commit -m "Add big file"
+<<<
+>>> /1 file changed/
+>>>= 0
+
+cd test/cli/output/work_bigmem_lite && bit remote add fs ../bigmem_remote
+<<<
+>>>= 0
+
+# ---- Push verifies the big file without loading it ----
+cd test/cli/output/work_bigmem_lite && bit push -u fs +RTS -M48m -RTS
+<<<
+>>> /Push complete/
+>>>= 0
+
+cmp test/cli/output/work_bigmem_lite/big.bin test/cli/output/bigmem_remote/big.bin && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ---- Verify reports a changed big file without loading it ----
+cd test/cli/output/work_bigmem_lite && printf 'x' >> big.bin && bit verify +RTS -M48m -RTS
+<<<
+n
+>>>2 /Metadata mismatch: big\.bin/
+>>>= 1
+
+# ======================================================================
+# SECTION 2: SOLID MODE - whole-blob CAS
+# ======================================================================
+
+mkdir -p test/cli/output/work_bigmem_solid && cd test/cli/output/work_bigmem_solid && bit init && bit config core.mode solid
+<<<
+>>> /Mode set to solid/
+>>>= 0
+
+cd test/cli/output/work_bigmem_solid && head -c 80M /dev/urandom > big.bin && cp big.bin ../work_bigmem_solid.orig && bit add big.bin +RTS -M48m -RTS
+<<<
+>>>= 0
+
+cd test/cli/output/work_bigmem_solid && bit commit -m "Add big file"
+<<<
+>>> /1 file changed/
+>>>= 0
+
+cd test/cli/output/work_bigmem_solid && rm big.bin && bit restore big.bin +RTS -M48m -RTS
+<<<
+>>>= 0
+
+cmp test/cli/output/work_bigmem_solid/big.bin test/cli/output/work_bigmem_solid.orig && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ======================================================================
+# SECTION 3: SOLID MODE - CDC chunks
+# ======================================================================
+
+mkdir -p test/cli/output/work_bigmem_cdc && cd test/cli/output/work_bigmem_cdc && bit init && bit config core.mode solid && bit config cdc.enabled true
+<<<
+>>> /Mode set to solid/
+>>>= 0
+
+cd test/cli/output/work_bigmem_cdc && cp ../work_bigmem_solid.orig big.bin && bit add big.bin +RTS -M48m -RTS
+<<<
+>>>= 0
+
+cd test/cli/output/work_bigmem_cdc && bit commit -m "Add big file"
+<<<
+>>> /1 file changed/
+>>>= 0
+
+# ---- The file really was chunked ----
+find test/cli/output/work_bigmem_cdc/.bit/cas -name '*.manifest' | wc -l | tr -d ' '
+<<<
+>>>
+1
+>>>= 0
+
+cd test/cli/output/work_bigmem_cdc && rm big.bin && bit restore big.bin +RTS -M48m -RTS
+<<<
+>>>= 0
+
+cmp test/cli/output/work_bigmem_cdc/big.bin test/cli/output/work_bigmem_solid.orig && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_bigmem_lite test/cli/output/work_bigmem_solid test/cli/output/work_bigmem_solid.orig test/cli/output/work_bigmem_cdc test/cli/output/bigmem_remote 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
