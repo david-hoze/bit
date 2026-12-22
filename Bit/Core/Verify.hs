@@ -7,6 +7,7 @@
 module Bit.Core.Verify
     ( VerifyTarget(..)
     , RepairMode(..)
+    , HashMode(..)
     , verify
     , repair
     , hydrate
@@ -36,6 +37,7 @@ import Bit.Types (BitM, BitEnv(..), Path(..), Hash(..), HashAlgo(..), hashToText
 import Bit.IO.Concurrency (Concurrency(..))
 import qualified Bit.Scan.Verify as Verify
 import qualified Bit.Scan.Local as Scan
+import Bit.Scan.Local (HashMode(..))
 import Bit.CAS (hasBlobInCas, writeBlobToCas)
 import Bit.CDC.Manifest (readManifestFromCas)
 import Data.Maybe (isNothing)
@@ -60,28 +62,30 @@ import qualified Bit.IO.Platform as Platform
 data VerifyTarget = VerifyLocal | VerifyRemotePath Remote
   deriving (Show, Eq)
 
--- | Whether to prompt before repairing or repair automatically.
-data RepairMode = PromptRepair | AutoRepair
+-- | Whether to prompt before repairing, repair automatically, or only report.
+data RepairMode = PromptRepair | AutoRepair | NoRepair
   deriving (Show, Eq)
 
 -- | Verify files at the target. Reports issues and offers/performs repair.
-verify :: VerifyTarget -> RepairMode -> Concurrency -> BitM ()
-verify VerifyLocal repairMode concurrency = do
+-- The 'HashMode' applies to local and filesystem targets. Cloud remotes report
+-- hashes without reading the files, so they are always checked by hash.
+verify :: VerifyTarget -> HashMode -> RepairMode -> Concurrency -> BitM ()
+verify VerifyLocal hashMode repairMode concurrency = do
     cwd <- asks envCwd
     bitDir <- asks envBitDir
-    liftIO $ verifyFilesystem cwd bitDir cwd Nothing repairMode concurrency
+    liftIO $ verifyFilesystem cwd bitDir cwd Nothing hashMode repairMode concurrency
 
-verify (VerifyRemotePath remote) repairMode concurrency = do
+verify (VerifyRemotePath remote) hashMode repairMode concurrency = do
     cwd <- asks envCwd
     bitDir <- asks envBitDir
     isFs <- isFilesystemRemote remote
     if isFs
-        then liftIO $ verifyFilesystem cwd bitDir (remoteUrl remote) (Just remote) repairMode concurrency
+        then liftIO $ verifyFilesystem cwd bitDir (remoteUrl remote) (Just remote) hashMode repairMode concurrency
         else liftIO $ verifyCloud cwd bitDir remote repairMode concurrency
 
 -- | Repair = verify with AutoRepair.
 repair :: VerifyTarget -> Concurrency -> BitM ()
-repair target = verify target AutoRepair
+repair target = verify target HashAsk AutoRepair
 
 -- | Hydrate: download missing files from a storage remote.
 -- Used after pulling from a metadata-only remote to download actual content.
@@ -123,13 +127,16 @@ hydrate concurrency = do
 -- cwd: the bit repository root (for loading repair sources).
 -- targetPath: the path to scan (cwd for local, remoteUrl for remote).
 -- mTargetRemote: Nothing for local target, Just remote for remote target.
-verifyFilesystem :: FilePath -> FilePath -> FilePath -> Maybe Remote -> RepairMode -> Concurrency -> IO ()
-verifyFilesystem cwd bitDir targetPath mTargetRemote repairMode concurrency = do
+verifyFilesystem :: FilePath -> FilePath -> FilePath -> Maybe Remote -> HashMode -> RepairMode -> Concurrency -> IO ()
+verifyFilesystem cwd bitDir targetPath mTargetRemote hashMode repairMode concurrency = do
     let label = maybe "local" (\r -> "remote '" ++ remoteName r ++ "'") mTargetRemote
     putStrLn $ "Verifying " ++ label ++ " files..."
 
     -- Build verbose phase callback (verify always rehashes, so messages reflect that)
     let onPhase = \case
+            Verify.PhaseCacheResult _ toHash totalBytes | HashSizeOnly <- hashMode ->
+                hPutStrLn stderr $ "Checking sizes of " ++ show toHash ++ " files ("
+                    ++ formatBytes totalBytes ++ "), not hashing binary files."
             Verify.PhaseCollected n ->
                 hPutStrLn stderr $ "Collecting files... " ++ show n ++ " found."
             Verify.PhaseCacheResult _cached toHash totalBytes ->
@@ -139,10 +146,17 @@ verifyFilesystem cwd bitDir targetPath mTargetRemote repairMode concurrency = do
                 hPutStrLn stderr $ "Rehashing " ++ show n ++ " files for verification."
 
     -- Verify with bandwidth detection
-    (result, skipped) <- Verify.verifyWithAbort targetPath Nothing concurrency (Just onPhase)
+    (result, sizeOnly) <- Verify.verifyWithAbort targetPath Nothing hashMode concurrency (Just onPhase)
 
     -- Report results
-    printVerifyResultWithSkipped result skipped
+    printVerifyResult result (length sizeOnly)
+    unless (null sizeOnly) $ do
+        isTTY <- hIsTerminalDevice stdin
+        let verifyCmd = maybe "bit verify" (\r -> "bit --remote " ++ remoteName r ++ " verify") mTargetRemote
+            reason = case hashMode of
+                HashAsk | not isTTY -> " (no terminal to ask)"
+                _                   -> ""
+        putStrLn $ "Checked sizes only" ++ reason ++ "; run '" ++ verifyCmd ++ " --full' to hash."
 
     -- Repair flow
     let indexDir = bitDir </> "index"
@@ -190,7 +204,7 @@ verifyCloudFull cwd remote repairMode concurrency = do
             when shouldShowProgress clearProgress
           )
 
-        printVerifyResultWithSkipped result []
+        printVerifyResult result 0
         let loadMeta = Verify.binaryEntries <$>
                 Verify.loadMetadataFromBundle (bundleForRemote (remoteName remote))
             loadTextPaths = Set.fromList . Verify.textEntryPaths <$>
@@ -199,7 +213,7 @@ verifyCloudFull cwd remote repairMode concurrency = do
             repairFlow cwd loadMeta loadTextPaths (Just remote) result.vrIssues repairMode concurrency
       else do
         result <- Verify.verifyRemote cwd remote Nothing concurrency
-        printVerifyResultWithSkipped result []
+        printVerifyResult result 0
         let loadMeta = Verify.binaryEntries <$>
                 Verify.loadMetadataFromBundle (bundleForRemote (remoteName remote))
             loadTextPaths = Set.fromList . Verify.textEntryPaths <$>
@@ -227,6 +241,7 @@ repairFlow :: FilePath -> IO [Verify.BinaryFileMeta] -> IO (Set.Set Path) -> May
 repairFlow cwd loadTargetMeta loadTextPaths mTargetRemote issues repairMode _concurrency = do
     shouldRepair <- case repairMode of
         AutoRepair -> pure True
+        NoRepair -> pure False
         PromptRepair -> do
             isTTY <- hIsTerminalDevice stdin
             if isTTY
@@ -611,19 +626,18 @@ truncateHash :: String -> String
 truncateHash s = take 16 s ++ if length s > 16 then "..." else ""
 
 -- | Print verify result with optional skipped file info.
-printVerifyResultWithSkipped :: Verify.VerifyResult -> [FilePath] -> IO ()
-printVerifyResultWithSkipped result skipped = do
-    if null result.vrIssues
-        then do
-            putStrLn $ "[OK] All " ++ show result.vrCount ++ " files match metadata."
-            unless (null skipped) $
-                putStrLn $ show (length skipped) ++ " files skipped (slow storage, hashing aborted)."
-        else do
-            mapM_ (printVerifyIssue truncateHash) result.vrIssues
-            putStrLn $ "Checked " ++ show result.vrCount ++ " files. "
-                ++ show (length result.vrIssues) ++ " issues found."
-            unless (null skipped) $
-                putStrLn $ show (length skipped) ++ " files skipped (slow storage, hashing aborted)."
+printVerifyResult :: Verify.VerifyResult -> Int -> IO ()
+printVerifyResult result sizeOnlyCount
+    | null result.vrIssues =
+        putStrLn $ "[OK] All " ++ show result.vrCount ++ " files match metadata" ++ sizeOnlyNote ++ "."
+    | otherwise = do
+        mapM_ (printVerifyIssue truncateHash) result.vrIssues
+        putStrLn $ "Checked " ++ show result.vrCount ++ " files" ++ sizeOnlyNote ++ ". "
+            ++ show (length result.vrIssues) ++ " issues found."
+  where
+    sizeOnlyNote
+        | sizeOnlyCount == 0 = ""
+        | otherwise          = " (" ++ show sizeOnlyCount ++ " by size only)"
 
 fsck :: FilePath -> IO ()
 fsck = Fsck.doFsck

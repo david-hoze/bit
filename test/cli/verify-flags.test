@@ -1,0 +1,167 @@
+# =============================================================================
+# Verify Flags - answer verify's questions without a terminal
+#
+# The tests run without a terminal. BIT_SLOW_HASH_SECONDS=0 makes any repo over
+# 20 MB count as slow, which is when verify would ask.
+#
+# Covers:
+# - no flag: sizes only, and the output says so
+# - --full catches a same-size change; --size-only does not
+# - --size-only still compares text files in full
+# - --repair / --no-repair
+# - the same on a filesystem remote
+# - contradictory and unknown flags
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_vflags test/cli/output/remote_vflags 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: SETUP
+# ======================================================================
+
+mkdir -p test/cli/output/work_vflags test/cli/output/remote_vflags && cd test/cli/output/work_vflags && bit init
+<<<
+>>> /.*[Ii]nitialized.*/
+>>>= 0
+
+cd test/cli/output/work_vflags && echo hello > note.txt && head -c 21M /dev/urandom > big.bin && bit add note.txt big.bin && bit commit -m "Add files" && bit remote add origin ../remote_vflags && bit push -u origin
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ======================================================================
+# SECTION 2: HASHING
+# ======================================================================
+
+# ---- Overwrite bytes in place: same size, different content ----
+cd test/cli/output/work_vflags && printf 'CORRUPT!' | dd of=big.bin conv=notrunc 2>/dev/null && wc -c < big.bin | tr -d ' '
+<<<
+>>>
+22020096
+>>>= 0
+
+# ---- No flag, no terminal: sizes only, and it says so ----
+cd test/cli/output/work_vflags && BIT_SLOW_HASH_SECONDS=0 bit verify 2>/dev/null
+<<<
+>>>
+Verifying local files...
+[OK] All 2 files match metadata (1 by size only).
+Checked sizes only (no terminal to ask); run 'bit verify --full' to hash.
+>>>= 0
+
+# ---- --full hashes without asking and catches the change ----
+cd test/cli/output/work_vflags && BIT_SLOW_HASH_SECONDS=0 bit verify --full
+<<<
+>>>2 /Metadata mismatch: big\.bin/
+>>>= 1
+
+# ---- --size-only skips hashing even when it would be fast ----
+cd test/cli/output/work_vflags && bit verify --size-only 2>/dev/null
+<<<
+>>>
+Verifying local files...
+[OK] All 2 files match metadata (1 by size only).
+Checked sizes only; run 'bit verify --full' to hash.
+>>>= 0
+
+# ======================================================================
+# SECTION 3: REPAIR
+# ======================================================================
+
+# ---- --no-repair reports and leaves the file alone ----
+cd test/cli/output/work_vflags && bit verify --full --no-repair
+<<<
+>>> /1 issues found/
+>>>= 1
+
+cmp -s test/cli/output/work_vflags/big.bin test/cli/output/remote_vflags/big.bin && echo identical || echo still-corrupt
+<<<
+>>>
+still-corrupt
+>>>= 0
+
+# ---- --repair fixes it without asking ----
+cd test/cli/output/work_vflags && bit verify --full --repair
+<<<
+>>> /REPAIRED.*big\.bin/
+>>>= 0
+
+cmp test/cli/output/work_vflags/big.bin test/cli/output/remote_vflags/big.bin && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ---- --size-only still notices a text file changed to the same size ----
+cd test/cli/output/work_vflags && echo jello > note.txt && bit verify --size-only --no-repair
+<<<
+>>>2 /note\.txt/
+>>>= 1
+
+cd test/cli/output/work_vflags && bit repair --size-only
+<<<
+>>> /REPAIRED.*note\.txt/
+>>>= 0
+
+# ======================================================================
+# SECTION 4: FILESYSTEM REMOTE
+# ======================================================================
+
+cd test/cli/output/remote_vflags && printf 'CORRUPT!' | dd of=big.bin conv=notrunc 2>/dev/null
+<<<
+>>>= 0
+
+cd test/cli/output/work_vflags && BIT_SLOW_HASH_SECONDS=0 bit --remote origin verify
+<<<
+>>> /Checked sizes only \(no terminal to ask\); run 'bit --remote origin verify --full' to hash\./
+>>>= 0
+
+cd test/cli/output/work_vflags && BIT_SLOW_HASH_SECONDS=0 bit --remote origin verify --full --no-repair
+<<<
+>>>2 /Metadata mismatch: big\.bin/
+>>>= 1
+
+cd test/cli/output/work_vflags && bit --remote origin verify --full --repair
+<<<
+>>> /REPAIRED.*big\.bin/
+>>>= 0
+
+cmp test/cli/output/work_vflags/big.bin test/cli/output/remote_vflags/big.bin && echo identical
+<<<
+>>>
+identical
+>>>= 0
+
+# ======================================================================
+# SECTION 5: BAD FLAGS
+# ======================================================================
+
+cd test/cli/output/work_vflags && bit verify --full --size-only
+<<<
+>>>2 /cannot use both --full and --size-only/
+>>>= 1
+
+cd test/cli/output/work_vflags && bit verify --bogus
+<<<
+>>>2 /unknown option '--bogus'/
+>>>= 1
+
+cd test/cli/output/work_vflags && bit repair --no-repair
+<<<
+>>>2 /unknown option '--no-repair'/
+>>>= 1
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_vflags test/cli/output/remote_vflags 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

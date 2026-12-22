@@ -343,26 +343,36 @@ commandRegistry =
     , CommandHelp
         { cmdName     = "verify"
         , cmdSynopsis = "Verify files match committed metadata"
-        , cmdUsage    = "bit verify"
+        , cmdUsage    = "bit verify [--full | --size-only] [--repair | --no-repair]"
         , cmdDesc     = [ "Verify that files match their committed metadata (hash, size)."
-                        , "On slow storage, measures throughput and offers to skip hashing."
+                        , "If hashing would take over a minute, asks whether to do it. Without"
+                        , "a terminal it checks binary files by size only, and says so."
                         , "If issues are found, offers to repair from configured remotes."
+                        , "The options below answer these questions in advance, for scripts."
+                        , "Cloud remotes are always checked by hash."
                         , ""
                         , "Use 'bit --remote <name> verify' to verify a remote." ]
-        , cmdOptions  = [HelpItem "--sequential" "Run verification sequentially"]
+        , cmdOptions  = [ HelpItem "--full" "Hash every file, however long it takes"
+                        , HelpItem "--size-only" "Compare binary files by size, without hashing"
+                        , HelpItem "--repair" "Repair issues without asking"
+                        , HelpItem "--no-repair" "Report issues without repairing"
+                        , HelpItem "--sequential" "Run verification sequentially" ]
         , cmdExamples = [ HelpItem "bit verify" "Verify local files"
+                        , HelpItem "bit verify --full --repair" "Check everything and fix it, unattended"
                         , HelpItem "bit --remote origin verify" "Verify remote files" ]
         }
     , CommandHelp
         { cmdName     = "repair"
         , cmdSynopsis = "Verify and repair files from remotes"
-        , cmdUsage    = "bit repair"
+        , cmdUsage    = "bit repair [--full | --size-only]"
         , cmdDesc     = [ "Same as 'bit verify' but repairs automatically without prompting."
                         , "Searches all configured remotes for correct versions of"
                         , "corrupted or missing files."
                         , ""
                         , "Use 'bit --remote <name> repair' to repair a remote." ]
-        , cmdOptions  = [HelpItem "--sequential" "Run verification sequentially"]
+        , cmdOptions  = [ HelpItem "--full" "Hash every file, however long it takes"
+                        , HelpItem "--size-only" "Compare binary files by size, without hashing"
+                        , HelpItem "--sequential" "Run verification sequentially" ]
         , cmdExamples = [ HelpItem "bit repair" "Repair local files"
                         , HelpItem "bit --remote origin repair" "Repair remote files" ]
         }

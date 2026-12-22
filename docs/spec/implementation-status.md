@@ -24,6 +24,8 @@
 | `FileToSync` | `Bit.Rclone.Sync` | TextToSync / BinaryToSync -- classifies files for sync |
 | `BinaryFileMeta` | `Bit.Scan.Verify` | Record: bfmPath, bfmHash, bfmSize |
 | `VerifyResult` | `Bit.Scan.Verify` | Record: vrCount, vrIssues |
+| `HashMode` | `Bit.Scan.Local` | HashAsk, HashFull, HashSizeOnly -- whether verify hashes contents on slow storage |
+| `RepairMode` | `Bit.Core.Verify` | PromptRepair, AutoRepair, NoRepair -- what verify does with issues |
 | `VerifyTarget` | `Bit.Core.Verify` | VerifyLocal or VerifyRemotePath Remote |
 | `DeviceInfo` | `Bit.Device.Identity` | UUID + storage type + optional hardware serial |
 | `RemoteType` | `Bit.Device.Identity` | RemoteFilesystem, RemoteDevice, RemoteCloud, RemoteGit |
@@ -109,7 +111,7 @@
 - `bit pull --manual-merge` -- interactive per-file conflict resolution
 - `bit merge --continue / --abort` -- merge lifecycle management
 - `bit fetch` -- fetch metadata bundle only
-- `bit verify` -- local verification against committed metadata (scan + git diff)
+- `bit verify` -- local verification against committed metadata (scan + git diff); `--full`, `--size-only`, `--repair`, `--no-repair` answer its questions in advance
 - `bit repair` -- verify + auto-repair from all remotes
 - `bit hydrate <remote>` -- download missing files after metadata-only pull (fetch bundle + sync from HEAD)
 - `bit --remote <name> verify / repair` -- remote file verification and repair
