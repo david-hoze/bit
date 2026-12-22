@@ -478,51 +478,20 @@ syncRemoteFiles mRemoteHash layout = withRemote $ \remote -> do
                     hPutStrLn stderr "hint: Run 'bit verify' to see all mismatches."
                     hPutStrLn stderr "hint: Run 'bit add' to update metadata, or 'bit restore' to restore files."
                     exitWith (ExitFailure 1)
-            -- Always upload binary files to remote CAS (both full and bare).
+            -- Upload the files' blobs to the remote CAS (both full and bare).
+            -- Only solid mode populates the local CAS, so in lite mode there is
+            -- usually nothing to upload and this step is skipped.
             -- TODO: Full layout then syncs same files to readable paths (double bandwidth).
             --       Future optimization: skip CAS upload for files that already exist at readable path.
-            let casDir = bitDir </> "cas"
-            -- Determine which CAS blobs the remote already has, for dedup.
-            -- Consult the local pushed-blobs cache first (spec Option C); fall
-            -- back to an O(remote-size) `rclone lsf` only on a cache miss.
-            remoteBlobs <- liftIO $ do
-                mCached <- readPushedBlobs bitDir (remoteName remote)
-                case mCached of
-                    Just cached -> do
-                        unless (null copyPaths) $
-                            putStrLn $ "Using local blob cache (" ++ show (Set.size cached)
-                                ++ " blob(s) known on remote)..."
-                        pure cached
-                    Nothing -> do
-                        unless (null copyPaths) $ putStrLn "Querying remote CAS for dedup..."
-                        queryRemoteBlobs remote
-            -- Collect all CAS-relative paths to upload in one batch.
-            -- In lite mode, CAS blobs may not exist locally — stage them from the working tree.
-            casRelPaths <- fmap concat $ liftIO $ mapM (collectCasPaths remoteBlobs cwd indexDir casDir) copyPaths
-            unless (null copyPaths) $
-                liftIO $ putStrLn $ "Uploading " ++ show (length casRelPaths) ++ " file(s) to CAS"
-                    ++ if not (Set.null remoteBlobs)
-                       then " (" ++ show (Set.size remoteBlobs) ++ " already on remote)..."
-                       else "..."
-            -- Batch upload: one rclone subprocess with --files-from.
-            -- CAS chunks are small (~128KB), so latency dominates — use high parallelism.
-            unless (null casRelPaths) $ liftIO $ do
-                progress <- CopyProgress.newSyncProgress (length casRelPaths)
-                CopyProgress.withSyncProgressReporter progress $
-                    CopyProgress.rcloneCopyFilesWithFlags ["--transfers", "32"]
-                        bitDir (remoteUrl remote) casRelPaths progress
-            -- Upload succeeded: every blob for the copied files is now on the
-            -- remote (was already there, or we just uploaded it). Refresh the
-            -- local pushed-blobs cache so the next push can skip `rclone lsf`.
-            -- Skip for metadata-only remotes, which carry no CAS.
-            unless (layout == Device.LayoutMetadata) $ liftIO $ do
-                pushedHashes <- concat <$> mapM (collectFileBlobHashes indexDir casDir) copyPaths
-                writePushedBlobs bitDir (remoteName remote)
-                    (remoteBlobs `Set.union` Set.fromList pushedHashes)
+            localBlobs <- liftIO $ mconcat <$> mapM (collectCasBlobs indexDir (bitDir </> "cas")) copyPaths
+            unless (Set.null (cbBlobs localBlobs) && Set.null (cbManifests localBlobs)) $
+                liftIO $ uploadCasBlobs bitDir remote localBlobs
             -- Full layout: also sync readable paths and apply move/delete.
             -- Bare layout: no readable tree, so Move/Delete are intentionally not applied.
             when (layout == Device.LayoutFull) $ do
                 let copyPathsPosix = map toPosix copyPaths
+                unless (null copyPaths) $ liftIO $
+                    putStrLn $ "Copying " ++ show (length copyPaths) ++ " file(s) to " ++ remoteName remote ++ "..."
                 progress <- liftIO $ CopyProgress.newSyncProgress (length actions)
                 liftIO $ CopyProgress.withSyncProgressReporter progress $ do
                     unless (null copyPathsPosix) $
@@ -534,50 +503,66 @@ syncRemoteFiles mRemoteHash layout = withRemote $ \remote -> do
     isCopy (Copy _ _) = True
     isCopy _          = False
 
--- | Collect CAS-relative paths for a file: chunk blobs + manifest (if chunked)
--- or whole blob (if not). Paths are relative to the .bit/ directory.
--- Filters out blobs already present on the remote (remoteBlobs set).
--- In lite mode, CAS blobs may not exist locally. If a whole blob is missing,
--- stage it from the working tree so the upload succeeds.
-collectCasPaths :: Set (Hash 'MD5) -> FilePath -> FilePath -> FilePath -> FilePath -> IO [FilePath]
-collectCasPaths remoteBlobs cwd indexDir casDir filePath = do
-    mMeta <- parseMetadataFile (indexDir </> filePath)
-    case mMeta of
-        Just mc -> do
-            mManifest <- readManifestFromCas casDir (metaHash mc)
-            case mManifest of
-                Just manifest -> do
-                    -- Chunked: upload only chunks not already on remote + always the manifest
-                    let newChunkPaths = [ casBlobPath "cas" (crHash cr)
-                                        | cr <- cmChunks manifest
-                                        , not (Set.member (crHash cr) remoteBlobs) ]
-                        manifestPath = casManifestPath "cas" (metaHash mc)
-                    pure (newChunkPaths ++ [manifestPath])
-                Nothing -> do
-                    -- Whole blob — skip if already on remote or not in local CAS
-                    let h = metaHash mc
-                    if Set.member h remoteBlobs
-                        then pure []
-                        else do
-                            exists <- hasBlobInCas casDir h
-                            if exists
-                                then pure [casBlobPath "cas" h]
-                                else pure []
-        Nothing -> pure []
+-- | What a push can upload to the remote CAS: only content that is actually in
+-- the local CAS.
+data CasBlobs = CasBlobs
+    { cbBlobs     :: Set (Hash 'MD5)  -- ^ Chunk hashes, or whole-file hashes if unchunked
+    , cbManifests :: Set (Hash 'MD5)  -- ^ Whole-file hashes of chunked files
+    }
 
--- | All CAS blob hashes a file resolves to: its chunk hashes if chunked, else
--- its whole-file hash. Used to refresh the pushed-blobs cache after a push.
--- Manifests are intentionally excluded (they are not tracked as remote blobs).
-collectFileBlobHashes :: FilePath -> FilePath -> FilePath -> IO [Hash 'MD5]
-collectFileBlobHashes indexDir casDir filePath = do
-    mMeta <- parseMetadataFile (indexDir </> filePath)
-    case mMeta of
+instance Semigroup CasBlobs where
+    CasBlobs b1 m1 <> CasBlobs b2 m2 = CasBlobs (b1 <> b2) (m1 <> m2)
+
+instance Monoid CasBlobs where
+    mempty = CasBlobs Set.empty Set.empty
+
+-- | Collect the local CAS blobs a file resolves to: its chunks and manifest if
+-- chunked, else its whole blob. Empty for text files and for files whose blob is
+-- not in the local CAS (lite mode).
+collectCasBlobs :: FilePath -> FilePath -> FilePath -> IO CasBlobs
+collectCasBlobs indexDir casDir filePath =
+    parseMetadataFile (indexDir </> filePath) >>= \case
+        Nothing -> pure mempty
         Just mc -> do
-            mManifest <- readManifestFromCas casDir (metaHash mc)
-            pure $ case mManifest of
-                Just manifest -> map crHash (cmChunks manifest)
-                Nothing       -> [metaHash mc]
-        Nothing -> pure []
+            let h = metaHash mc
+            readManifestFromCas casDir h >>= \case
+                Just manifest -> pure $
+                    CasBlobs (Set.fromList (map crHash (cmChunks manifest))) (Set.singleton h)
+                Nothing -> do
+                    exists <- hasBlobInCas casDir h
+                    pure $ if exists then CasBlobs (Set.singleton h) Set.empty else mempty
+
+-- | Upload blobs the remote CAS lacks (manifests always), then record them in
+-- the local pushed-blobs cache.
+uploadCasBlobs :: FilePath -> Remote -> CasBlobs -> IO ()
+uploadCasBlobs bitDir remote (CasBlobs blobs manifests) = do
+    -- Consult the local pushed-blobs cache first (spec Option C); fall back to
+    -- an O(remote-size) `rclone lsf` only on a cache miss.
+    remoteBlobs <- readPushedBlobs bitDir (remoteName remote) >>= \case
+        Just cached -> do
+            putStrLn $ "Using local blob cache (" ++ show (Set.size cached)
+                ++ " blob(s) known on remote)..."
+            pure cached
+        Nothing -> do
+            putStrLn "Querying remote CAS for dedup..."
+            queryRemoteBlobs remote
+    let (alreadyThere, newBlobs) = Set.partition (`Set.member` remoteBlobs) blobs
+        casRelPaths = map (casBlobPath "cas") (Set.toList newBlobs)
+            ++ map (casManifestPath "cas") (Set.toList manifests)
+    putStrLn $ "Uploading " ++ show (length casRelPaths) ++ " file(s) to CAS"
+        ++ (if Set.null alreadyThere
+            then ""
+            else " (" ++ show (Set.size alreadyThere) ++ " already on remote)")
+        ++ "..."
+    -- Batch upload: one rclone subprocess with --files-from.
+    -- CAS chunks are small (~128KB), so latency dominates — use high parallelism.
+    unless (null casRelPaths) $ do
+        progress <- CopyProgress.newSyncProgress (length casRelPaths)
+        CopyProgress.withSyncProgressReporter progress $
+            CopyProgress.rcloneCopyFilesWithFlags ["--transfers", "32"]
+                bitDir (remoteUrl remote) casRelPaths progress
+    -- A failed upload throws, so here every blob in the set is on the remote.
+    writePushedBlobs bitDir (remoteName remote) (remoteBlobs `Set.union` blobs)
 
 -- ============================================================================
 -- Bundle helpers (cloud transport)

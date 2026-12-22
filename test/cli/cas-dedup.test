@@ -45,6 +45,11 @@ cd test/cli/output/work_dedup_a && bit config cdc.max-size 1024
 <<<
 >>>= 0
 
+# CDC is off by default; without it files are whole blobs and share nothing
+cd test/cli/output/work_dedup_a && bit config cdc.enabled true
+<<<
+>>>= 0
+
 # Create a binary file large enough for multiple chunks
 cd test/cli/output/work_dedup_a && dd if=/dev/zero of=data.bin bs=1 count=4096 2>/dev/null
 <<<
@@ -89,10 +94,10 @@ cd test/cli/output/work_dedup_a && bit add data.bin && bit commit -m "Small edit
 >>> /\[main|master/
 >>>= 0
 
-# Push should report "already on remote" — proves dedup is filtering
+# The edited file shares its one all-zero chunk with the first version
 cd test/cli/output/work_dedup_a && bit push
 <<<
->>> /already on remote/
+>>> /\(1 already on remote\)/
 >>>= 0
 
 # ======================================================================
