@@ -81,7 +81,7 @@ Verifies local working tree files match their committed metadata. Uses a bandwid
 **Why scan + git diff (not direct file-vs-metadata comparison):** An earlier approach loaded metadata from `.bit/index/` on disk and compared file hashes against it. The problem: any command that scans the working directory (`bit status`, `bit add`, etc.) updates `.bit/index/` metadata to reflect current file state. If a file was corrupted and the user happened to run `bit status` first, the metadata would be updated to match the corrupted content -- and verification would pass. By comparing against the *committed* state in git, verification is immune to stale metadata.
 
 **Verification steps:**
-1. `Scan.scanWorkingDirWithAbort' True` -- hash files with bandwidth detection (force-rehash bypasses cache)
+1. `Scan.scanWorkingDirWithAbort' True hashMode` -- hash files with bandwidth detection (force-rehash bypasses cache)
 2. `Scan.writeMetadataFiles` -- update `.bit/index/` to match scan results
 3. `git diff --name-only` in `.bit/index` repo -- find files whose metadata changed from HEAD
 4. For each changed binary file: read committed metadata (`git show HEAD:<path>`) for expected hash/size, read filesystem metadata for actual hash/size -> `HashMismatch`
@@ -108,7 +108,25 @@ Note: verify always shows "0 cached" because it bypasses the hash cache to ensur
 2. **Threshold**: If total bytes are below 20 MB, skip bandwidth check and hash all files.
 3. **Throughput measurement**: If >100 MB of uncached files remain, reads a 10 MB sample and estimates total time.
 4. **Abort prompt**: If estimated time exceeds 60 seconds, prompts the user with option for size-only verification.
-5. **Size-only fallback**: If the user declines, uncached files are verified by size only -- same-size content corruption is not detected but covers the majority of real-world corruption (partial writes, truncation, failed transfers).
+5. **Size-only fallback**: If the user declines, binary files are verified by size only -- same-size content corruption is not detected but covers the majority of real-world corruption (partial writes, truncation, failed transfers). Text files are small and are always compared in full.
+6. **No terminal**: There is nobody to ask, so slow hashing falls back to size-only. The exit code stays 0 if sizes match.
+
+A size-only result never looks like a full one: the summary says how many files were checked `by size only`, followed by a line such as `Checked sizes only (no terminal to ask); run 'bit verify --full' to hash.`
+
+### Answering in Advance
+
+These flags replace the questions, for scripts and scheduled jobs. They work with `bit --remote <name> verify` too.
+
+| Flag | Effect |
+|---|---|
+| `--full` | Hash every file, no speed check and no question |
+| `--size-only` | Compare binary files by size, no question |
+| `--repair` | Repair issues without asking |
+| `--no-repair` | Report issues and exit 1 without repairing |
+
+`bit repair` accepts `--full` and `--size-only`. Contradictory or unknown flags are an error. Cloud remotes return hashes without reading files, so they are always checked by hash.
+
+`BIT_SLOW_HASH_SECONDS` changes the 60-second limit (used by the tests to force the slow path).
 
 ### Error Display
 

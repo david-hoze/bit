@@ -7,6 +7,7 @@ module Bit.Scan.Local
   ( scanWorkingDir
   , scanWorkingDirWithAbort
   , scanWorkingDirWithAbort'
+  , HashMode(..)
   , ScanResult(..)
   , ScanPhase(..)
   , writeMetadataFiles
@@ -37,7 +38,7 @@ import System.Directory
 import System.IO (withFile, IOMode(ReadMode), hIsEOF, hPutStr, hPutStrLn, hIsTerminalDevice, hFlush, stderr, stdin)
 import Data.List (dropWhileEnd, isPrefixOf, maximumBy)
 import Data.Either (isRight)
-import Data.Maybe (catMaybes, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import qualified Data.ByteString as BS
 import Control.Monad (void, when, forM_, filterM)
 import Data.Foldable (traverse_)
@@ -65,6 +66,7 @@ import Data.Time.Clock (getCurrentTime, diffUTCTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Bit.IO.Concurrency (Concurrency(..), ioConcurrency)
 import System.Environment (lookupEnv)
+import Text.Read (readMaybe)
 import qualified Bit.Git.Run as Git
 
 -- | Resolve the .bit root directory from a working directory root.
@@ -87,6 +89,13 @@ resolveBitRoot root = do
 -- Binary file extensions that should never be treated as text (hardcoded, not configurable)
 binaryExtensions :: [String]
 binaryExtensions = [".mp4", ".zip", ".bin", ".exe", ".dll", ".so", ".dylib", ".jpg", ".jpeg", ".png", ".gif", ".pdf", ".gz", ".bz2", ".xz", ".tar", ".rar", ".7z", ".iso", ".img", ".dmg", ".deb", ".rpm", ".msi"]
+
+-- | Whether verification hashes file contents when that would be slow.
+data HashMode
+  = HashAsk       -- ^ Ask on slow storage; without a terminal, check sizes only
+  | HashFull      -- ^ Always hash every file
+  | HashSizeOnly  -- ^ Never hash binary files, compare sizes
+  deriving (Show, Eq)
 
 -- | Result of a scan that may skip some files.
 data ScanResult = ScanResult
@@ -488,6 +497,44 @@ measureThroughput filePath = do
     let elapsed = realToFrac (diffUTCTime end start) :: Double
     pure (fromIntegral bytesRead / max 0.001 elapsed)
 
+-- | Estimate how long hashing will take and, if that is over the limit, ask
+-- whether to do it. Returns True to skip hashing. Without a terminal there is
+-- nobody to ask, so slow hashing is skipped.
+askToSkipSlowHashing :: [FileToHash] -> Integer -> IO Bool
+askToSkipSlowHashing needsHashing totalBytesNeeded = do
+    -- Pick a large file for accurate throughput measurement
+    -- (tiny files give meaningless results due to timer granularity)
+    let sampleFile = case filter (\f -> fthSize f >= 1048576) needsHashing of
+            (f:_) -> f
+            []    -> maximumBy (\a b -> compare (fthSize a) (fthSize b)) needsHashing
+    throughput <- measureThroughput (fthFull sampleFile)
+    limitSecs <- slowHashLimitSecs
+    let estimatedSecs = fromIntegral totalBytesNeeded / throughput
+    if estimatedSecs <= limitSecs
+        then pure False
+        else do
+            let mins = estimatedSecs / 60
+                speedStr = formatBytes (round throughput :: Integer) ++ "/s"
+            hPutStrLn stderr $ "Hashing is slow (" ++ speedStr
+                ++ "). Estimated: " ++ show (ceiling mins :: Int)
+                ++ " min for " ++ show (length needsHashing) ++ " files."
+            isTTY <- hIsTerminalDevice stdin
+            if isTTY
+                then do
+                    hPutStrLn stderr "Size-only verification covers most corruption cases."
+                    hPutStr stderr "Continue full hashing? [y/N] "
+                    hFlush stderr
+                    response <- getLine
+                    pure (response /= "y" && response /= "Y")
+                else pure True
+
+-- | Longest hashing time (in seconds) accepted without asking: 60, or
+-- @BIT_SLOW_HASH_SECONDS@ if set to a number.
+slowHashLimitSecs :: IO Double
+slowHashLimitSecs = do
+    mLimit <- lookupEnv "BIT_SLOW_HASH_SECONDS"
+    pure $ fromMaybe 60 (mLimit >>= readMaybe)
+
 -- | Main scan function. Always hashes all files (no bandwidth abort).
 scanWorkingDir :: FilePath -> Concurrency -> IO [FileEntry]
 scanWorkingDir root concurrencyMode = do
@@ -555,16 +602,17 @@ scanWorkingDir root concurrencyMode = do
         pure $ dirEntries ++ catMaybes mFileEntries
 
 -- | Scan with bandwidth detection. Measures storage throughput before committing
--- to hash all files. If estimated time exceeds 60 seconds, prompts the user.
+-- to hash all files. If estimated time exceeds the limit, prompts the user.
 -- Returns entries (with hashes) and skipped file paths.
 -- The Concurrency parameter controls hashing parallelism (Sequential = 1 thread).
 scanWorkingDirWithAbort :: FilePath -> Concurrency -> Maybe (ScanPhase -> IO ()) -> IO ScanResult
-scanWorkingDirWithAbort = scanWorkingDirWithAbort' False
+scanWorkingDirWithAbort = scanWorkingDirWithAbort' False HashAsk
 
 -- | Like 'scanWorkingDirWithAbort' but with an option to skip the hash cache.
 -- When forceRehash is True, all files are re-hashed regardless of cache state.
-scanWorkingDirWithAbort' :: Bool -> FilePath -> Concurrency -> Maybe (ScanPhase -> IO ()) -> IO ScanResult
-scanWorkingDirWithAbort' forceRehash root concurrencyMode mCallback = do
+-- The 'HashMode' can answer the slow-storage question in advance.
+scanWorkingDirWithAbort' :: Bool -> HashMode -> FilePath -> Concurrency -> Maybe (ScanPhase -> IO ()) -> IO ScanResult
+scanWorkingDirWithAbort' forceRehash hashMode root concurrencyMode mCallback = do
     mBitRoot <- resolveBitRoot root
     case mBitRoot of
       Nothing -> pure (ScanResult [] [])
@@ -595,33 +643,12 @@ scanWorkingDirWithAbort' forceRehash root concurrencyMode mCallback = do
             else traverse_ (\cb -> cb (PhaseCacheResult (length cacheHits) (length needsHashing) totalBytesNeeded)) mCallback
 
         -- Phase 2: bandwidth check — only if significant work remains
-        shouldSkip <- if null needsHashing || totalBytesNeeded < 20 * 1024 * 1024
-            then pure False
-            else do
-                -- Pick a large file for accurate throughput measurement
-                -- (tiny files give meaningless results due to timer granularity)
-                let sampleFile = case filter (\f -> fthSize f >= 1048576) needsHashing of
-                        (f:_) -> f
-                        []    -> maximumBy (\a b -> compare (fthSize a) (fthSize b)) needsHashing
-                throughput <- measureThroughput (fthFull sampleFile)
-                let estimatedSecs = fromIntegral totalBytesNeeded / throughput
-                if estimatedSecs <= 60
-                    then pure False
-                    else do
-                        let mins = estimatedSecs / 60
-                            speedStr = formatBytes (round throughput :: Integer) ++ "/s"
-                        hPutStrLn stderr $ "Hashing is slow (" ++ speedStr
-                            ++ "). Estimated: " ++ show (ceiling mins :: Int)
-                            ++ " min for " ++ show (length needsHashing) ++ " files."
-                        hPutStrLn stderr "Size-only verification covers most corruption cases."
-                        hPutStr stderr "Continue full hashing? [y/N] "
-                        hFlush stderr
-                        isTTY <- hIsTerminalDevice stdin
-                        if isTTY
-                            then do
-                                response <- getLine
-                                pure (response /= "y" && response /= "Y")
-                            else pure True  -- non-interactive: skip
+        shouldSkip <- case hashMode of
+            HashFull     -> pure False
+            HashSizeOnly -> pure True
+            HashAsk
+                | null needsHashing || totalBytesNeeded < 20 * 1024 * 1024 -> pure False
+                | otherwise -> askToSkipSlowHashing needsHashing totalBytesNeeded
 
         if shouldSkip
             then pure $ ScanResult

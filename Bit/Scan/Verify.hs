@@ -37,6 +37,7 @@ import Data.Maybe (maybeToList, isJust)
 import qualified Data.Text as T
 import qualified Bit.Git.Run as Git
 import Bit.Config.Metadata (MetaContent(..), parseMetadata, parseMetadataFile, hashFile, hashFileLike, serializeMetadata)
+import qualified Bit.Config.File as ConfigFile
 import qualified Bit.Scan.Remote as Remote.Scan
 import qualified Bit.Remote
 import qualified Bit.Rclone.Run as Transport
@@ -370,30 +371,37 @@ verifyFiles root filePaths = do
 
 -- | Verify with bandwidth detection. Uses scanWorkingDirWithAbort to measure
 -- throughput and optionally skip hashing on slow storage.
--- Returns the verify result plus a list of files that were skipped.
-verifyWithAbort :: FilePath -> Maybe (IORef Int) -> Concurrency -> Maybe (Scan.ScanPhase -> IO ()) -> IO (VerifyResult, [FilePath])
-verifyWithAbort root mCounter concurrency mCallback = do
-  Scan.ScanResult entries skipped <- Scan.scanWorkingDirWithAbort' True root concurrency mCallback
+-- Returns the verify result plus the binary files checked by size only.
+verifyWithAbort :: FilePath -> Maybe (IORef Int) -> Scan.HashMode -> Concurrency -> Maybe (Scan.ScanPhase -> IO ()) -> IO (VerifyResult, [FilePath])
+verifyWithAbort root mCounter hashMode concurrency mCallback = do
+  Scan.ScanResult entries skipped <- Scan.scanWorkingDirWithAbort' True hashMode root concurrency mCallback
 
-  -- For skipped files, create size-only entries: committed hash + actual file size.
-  -- If the size changed, git diff will detect the mismatch.
-  sizeEntries <- if null skipped
-      then pure []
+  -- For skipped files, build entries without hashing the large ones:
+  -- - binary: committed hash + actual size, so git diff sees a changed size.
+  -- - text: always checked in full. Text files are small, and git diff compares
+  --   their contents rather than a hash.
+  (skippedEntries, sizeOnly) <- if null skipped
+      then pure ([], [])
       else do
           indexDir' <- resolveIndexDir root
           committedMeta <- loadCommittedBinaryMetadata indexDir'
-          let metaMap = Map.fromList
-                [(unPath (bfmPath m), (bfmHash m, bfmSize m)) | m <- committedMeta]
-          pure $ concatMap (\(rel, actualSize) ->
-              case Map.lookup rel metaMap of
-                  Just (h, _) -> [FileEntry (Path rel) (File h actualSize BinaryContent)]
-                  Nothing     -> []
-              ) skipped
+          committedText <- loadCommittedTextPaths indexDir'
+          textConfig <- ConfigFile.readTextConfig
+          let hashMap = Map.fromList [(unPath (bfmPath m), bfmHash m) | m <- committedMeta]
+              sizeEntries =
+                [ FileEntry (Path rel) (File h actualSize BinaryContent)
+                | (rel, actualSize) <- skipped
+                , Just h <- [Map.lookup rel hashMap] ]
+              skippedText = [f | f@(rel, _) <- skipped, Path rel `Set.member` committedText]
+          textEntries <- traverse (\(rel, actualSize) -> do
+              (h, contentType) <- Scan.hashAndClassifyFile (root </> rel) actualSize textConfig MD5 Nothing
+              pure (FileEntry (Path rel) (File h actualSize contentType))) skippedText
+          pure (sizeEntries ++ textEntries, [rel | (rel, _) <- skipped, Map.member rel hashMap])
 
   when (isJust mCallback) $ hPutStrLn stderr "Comparing against committed metadata..."
-  result <- findIssuesFromScan root (entries ++ sizeEntries)
+  result <- findIssuesFromScan root (entries ++ skippedEntries)
   traverse_ (\ref -> atomicModifyIORef' ref (\_ -> (vrCount result, ()))) mCounter
-  pure (result, [rel | (rel, _) <- skipped])
+  pure (result, sizeOnly)
 
 -- | Extract metadata from a bundle's HEAD commit.
 -- Reads the hash from the bundle, then loads metadata from that commit.

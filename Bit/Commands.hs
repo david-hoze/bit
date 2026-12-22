@@ -21,7 +21,7 @@ import System.IO (hPutStrLn, stderr)
 import Control.Monad (when, unless, void)
 import qualified System.Directory as Dir
 import qualified Bit.Git.Run as Git
-import Data.List (dropWhileEnd, isPrefixOf, stripPrefix)
+import Data.List (dropWhileEnd, intercalate, isPrefixOf, stripPrefix)
 import qualified System.Info
 -- Strict IO imports to avoid Windows file locking issues
 import qualified Data.ByteString as BS
@@ -385,6 +385,35 @@ extractRemoteTarget ["--remote"] = RemoteError
     "'--remote' requires a remote name argument."
 extractRemoteTarget args = NoRemote args
 
+-- | Parse the flags of @bit verify@ / @bit repair@ and run the action with
+-- them, or print the problem and exit 1.
+withVerifyFlags :: Bit.RepairMode -> [String] -> (Bit.HashMode -> Bit.RepairMode -> IO ()) -> IO ()
+withVerifyFlags defaultRepair flags action =
+    case parseVerifyFlags defaultRepair flags of
+        Right (hashMode, repairMode) -> action hashMode repairMode
+        Left msg -> do
+            hPutStrLn stderr $ "error: " ++ msg
+            exitWith (ExitFailure 1)
+
+-- | @bit repair@ (default 'Bit.AutoRepair') takes only the hashing flags.
+parseVerifyFlags :: Bit.RepairMode -> [String] -> Either String (Bit.HashMode, Bit.RepairMode)
+parseVerifyFlags defaultRepair flags = do
+    case filter (`notElem` allowed) flags of
+        []    -> Right ()
+        (f:_) -> Left $ "unknown option '" ++ f ++ "' (expected " ++ intercalate ", " allowed ++ ")"
+    hashMode <- pick ("--full", Bit.HashFull) ("--size-only", Bit.HashSizeOnly) Bit.HashAsk
+    repairMode <- pick ("--repair", Bit.AutoRepair) ("--no-repair", Bit.NoRepair) defaultRepair
+    pure (hashMode, repairMode)
+  where
+    allowed = ["--full", "--size-only", "--sequential"] ++ case defaultRepair of
+        Bit.AutoRepair -> []
+        _              -> ["--repair", "--no-repair"]
+    pick (flagA, a) (flagB, b) def = case (flagA `elem` flags, flagB `elem` flags) of
+        (True, True)   -> Left $ "cannot use both " ++ flagA ++ " and " ++ flagB
+        (True, False)  -> Right a
+        (False, True)  -> Right b
+        (False, False) -> Right def
+
 -- | Execute a command in the context of an ephemeral remote workspace.
 -- Each command fetches the bundle from remote, inflates into a temp workspace,
 -- operates, re-bundles if needed, and pushes back. No persistent workspace.
@@ -414,10 +443,10 @@ runRemoteCommand remoteName args = do
             let isSequential = "--sequential" `elem` args
                 concurrency = if isSequential then Sequential else Parallel 0
                 cmd = filter (/= "--sequential") args
-                runVerifyCmd repairMode = do
+                runVerifyCmd defaultRepair flags = withVerifyFlags defaultRepair flags $ \hashMode repairMode -> do
                     remoteBitDir <- resolveBitDir cwd
                     let env = BitEnv cwd remoteBitDir "" (Just remote) NoForce
-                    runBitM env $ Bit.verify (Bit.VerifyRemotePath remote) repairMode concurrency
+                    runBitM env $ Bit.verify (Bit.VerifyRemotePath remote) hashMode repairMode concurrency
                 rejectFilesystem = do
                     mType <- Device.readRemoteType cwd remoteName
                     let isFs = maybe False Device.isFilesystemType mType
@@ -444,10 +473,10 @@ runRemoteCommand remoteName args = do
                     rejectFilesystem >> rejectMetadataOnly >> RemoteWorkspace.logRemote remote rest >>= exitWith
                 ("ls-files":rest) ->
                     rejectFilesystem >> rejectMetadataOnly >> RemoteWorkspace.lsFilesRemote remote rest >>= exitWith
-                ["verify"] ->
-                    runVerifyCmd Bit.PromptRepair
-                ["repair"] ->
-                    runVerifyCmd Bit.AutoRepair
+                ("verify":flags) ->
+                    runVerifyCmd Bit.PromptRepair flags
+                ("repair":flags) ->
+                    runVerifyCmd Bit.AutoRepair flags
                 _ -> do
                     hPutStrLn stderr $ "error: command not supported in remote context: " ++ unwords cmd
                     hPutStrLn stderr "Supported: init, add, commit, status, log, ls-files, verify, repair"
@@ -772,8 +801,10 @@ runCommand args = do
         ("ls-files":rest)               -> Bit.lsFiles prefix rest >>= exitWith
         ["remote", "show"]              -> runBase $ Bit.remoteShow Nothing
         ["remote", "show", name]        -> runBaseWithRemote name $ Bit.remoteShow (Just name)
-        ["verify"]                      -> runBase $ Bit.verify Bit.VerifyLocal Bit.PromptRepair concurrency
-        ["repair"]                      -> runBase $ Bit.verify Bit.VerifyLocal Bit.AutoRepair concurrency
+        ("verify":flags)                -> withVerifyFlags Bit.PromptRepair flags $ \hashMode repairMode ->
+            runBase $ Bit.verify Bit.VerifyLocal hashMode repairMode concurrency
+        ("repair":flags)                -> withVerifyFlags Bit.AutoRepair flags $ \hashMode repairMode ->
+            runBase $ Bit.verify Bit.VerifyLocal hashMode repairMode concurrency
         ["hydrate", name]               -> runBaseWithRemote name $ Bit.hydrate concurrency
         ["hydrate"]                     -> do hPutStrLn stderr "usage: bit hydrate <remote>"; exitWith (ExitFailure 1)
 
