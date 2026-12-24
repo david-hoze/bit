@@ -1,0 +1,184 @@
+# =============================================================================
+# Subrepo Add - `bit add <child>` must leave the child a working repo
+#
+# Covers:
+# - a bit child keeps its history and stays clean after bit add in the parent
+# - new child commits show up in the parent and can be recorded
+# - parent verify, repair and push are not confused by the child's entry
+# - bit add from a subdirectory of the parent
+# - a child stranded by bit v0.1.3 or older gets its history back
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_subadd test/cli/output/remote_subadd 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: SETUP - a bit repo inside a bit repo
+# ======================================================================
+
+mkdir -p test/cli/output/work_subadd/child test/cli/output/remote_subadd && cd test/cli/output/work_subadd && bit init && echo top > top.txt && bit add top.txt && bit commit -m top
+<<<
+>>> /1 file changed/
+>>>= 0
+
+cd test/cli/output/work_subadd/child && bit init && echo hello > a.txt && head -c 100000 /dev/urandom > big.bin && bit add . && bit commit -m first
+<<<
+>>> /2 files changed/
+>>>= 0
+
+# ======================================================================
+# SECTION 2: ADD THE CHILD
+# ======================================================================
+
+cd test/cli/output/work_subadd && bit add child && bit commit -m "Add child"
+<<<
+>>> /create mode 160000 child.\.bit.index/
+>>>= 0
+
+cd test/cli/output/work_subadd/child && bit log --format=%s && bit status --short && bit verify 2>/dev/null
+<<<
+>>>
+first
+Verifying local files...
+[OK] All 2 files match metadata.
+>>>= 0
+
+# ---- The parent is clean too ----
+cd test/cli/output/work_subadd && bit status --short
+<<<
+>>>
+>>>= 0
+
+# ======================================================================
+# SECTION 3: COMMIT IN THE CHILD, RECORD IT IN THE PARENT
+# ======================================================================
+
+cd test/cli/output/work_subadd/child && echo more >> a.txt && bit add a.txt && bit commit -q -m second && bit log --format=%s
+<<<
+>>>
+second
+first
+>>>= 0
+
+cd test/cli/output/work_subadd && bit status --short
+<<<
+>>>
+ M child/.bit/index
+>>>= 0
+
+cd test/cli/output/work_subadd && bit add child && bit commit -q -m "Bump child" && bit status --short
+<<<
+>>>
+>>>= 0
+
+test "$(git -C test/cli/output/work_subadd/.bit/index rev-parse HEAD:child/.bit/index)" = "$(git -C test/cli/output/work_subadd/child/.bit/index rev-parse HEAD)" && echo current
+<<<
+>>>
+current
+>>>= 0
+
+# ======================================================================
+# SECTION 4: PARENT VERIFY, REPAIR AND PUSH
+# ======================================================================
+
+cd test/cli/output/work_subadd && bit verify 2>/dev/null
+<<<
+>>>
+Verifying local files...
+[OK] All 1 files match metadata.
+>>>= 0
+
+cd test/cli/output/work_subadd && bit repair
+<<<
+>>> /\[OK\] All 1 files match metadata/
+>>>= 0
+
+cd test/cli/output/work_subadd && bit remote add origin ../remote_subadd && bit push -u origin
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- Push a commit that changes both a file and the child ----
+cd test/cli/output/work_subadd/child && echo again >> a.txt && bit add a.txt && bit commit -m third
+<<<
+>>> /1 file changed/
+>>>= 0
+
+cd test/cli/output/work_subadd && echo top2 > top.txt && bit add top.txt child && bit commit -m both && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+cat test/cli/output/remote_subadd/top.txt
+<<<
+>>>
+top2
+>>>= 0
+
+cd test/cli/output/work_subadd && bit --remote origin verify
+<<<
+>>> /\[OK\] All 1 files match metadata/
+>>>= 0
+
+# ======================================================================
+# SECTION 5: ADD FROM A SUBDIRECTORY
+# ======================================================================
+
+mkdir -p test/cli/output/work_subadd/dir/inner && cd test/cli/output/work_subadd/dir/inner && git init -q && echo x > x.txt && git add x.txt && git commit -m inner
+<<<
+>>> /1 file changed/
+>>>= 0
+
+cd test/cli/output/work_subadd/dir && bit add inner/ && bit commit -m "Add inner"
+<<<
+>>> /create mode 160000 dir.inner/
+>>>= 0
+
+cd test/cli/output/work_subadd/dir/inner && git log --format=%s && git status --short
+<<<
+>>>
+inner
+>>>= 0
+
+# ======================================================================
+# SECTION 6: RECOVER A STRANDED CHILD
+# ======================================================================
+
+# ---- Recreate what bit v0.1.3 left behind: the child's .git in the index ----
+cd test/cli/output/work_subadd && rm .bit/index/child/.bit/index/.git && mv child/.bit/index/.git .bit/index/child/.bit/index/.git && test ! -e child/.bit/index/.git && echo stranded
+<<<
+>>>
+stranded
+>>>= 0
+
+cd test/cli/output/work_subadd && bit add child
+<<<
+>>>2 /Restored the git history of subrepo 'child.\.bit.index'/
+>>>= 0
+
+cd test/cli/output/work_subadd/child && bit log --format=%s && bit status --short
+<<<
+>>>
+third
+second
+first
+>>>= 0
+
+cd test/cli/output/work_subadd && bit status --short
+<<<
+>>>
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_subadd test/cli/output/remote_subadd 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

@@ -49,6 +49,7 @@ module Bit.Git.Run
     , ConflictType(..)
     , readFileFromRef
     , listFilesInRef
+    , parseLsTreeFiles
     , fsck
     , hasStagedChanges
     , getDiffNameStatus
@@ -610,12 +611,26 @@ readFileFromRef gitRef path = do
     ExitSuccess | not (null out) -> Just out
     _ -> Nothing
 
--- | List all files in a Git ref's tree (recursive). Returns paths relative to work tree root.
+-- | File paths from @git ls-tree -r@ output (without @--name-only@). Subrepos
+-- (160000 "commit" entries) are skipped: they are pointers to a commit in another
+-- repo, with no file of their own to verify or copy.
+parseLsTreeFiles :: String -> [FilePath]
+parseLsTreeFiles out =
+    [ path
+    | line <- lines out
+    , (meta, '\t' : path) <- [break (== '\t') line]
+    , (_mode : objType : _) <- [words meta]
+    , objType /= "commit"
+    , not (null path)
+    ]
+
+-- | List all files in a Git ref's tree (recursive), without subrepos.
+-- Returns paths relative to work tree root.
 listFilesInRef :: String -> IO [FilePath]
 listFilesInRef gitRef = do
-  (code, out, _) <- runGitWithOutput ["ls-tree", "-r", "--name-only", gitRef]
+  (code, out, _) <- runGitWithOutput ["ls-tree", "-r", gitRef]
   pure $ case code of
-    ExitSuccess -> filter (not . null) (lines out)
+    ExitSuccess -> parseLsTreeFiles out
     _ -> []
 
 -- | Run git fsck to check metadata history integrity.
@@ -641,40 +656,36 @@ data NameStatusChange
     deriving (Show, Eq)
 
 -- | Parse raw `git diff --name-status` output into structured changes.
+-- Fields are separated by tabs; paths may contain spaces.
 parseNameStatusOutput :: String -> [NameStatusChange]
-parseNameStatusOutput = mapMaybe parseLine . lines
+parseNameStatusOutput = mapMaybe (parseFields . splitTabs) . lines
   where
-    parseLine line = case line of
-        (fileStatus:rest)
-            | fileStatus == 'R' || fileStatus == 'C' ->
-                case words (dropWhile (\c -> c /= '\t' && c /= ' ') rest) of
-                    (old:new:_) -> Just $ case fileStatus of
-                        'R' -> Renamed old new
-                        _  -> Copied old new
-                    _ -> Nothing
-            | fileStatus == 'A' ->
-                case words rest of (path:_) -> Just (Added path); _ -> Nothing
-            | fileStatus == 'D' ->
-                case words rest of (path:_) -> Just (Deleted path); _ -> Nothing
-            | fileStatus == 'M' ->
-                case words rest of (path:_) -> Just (Modified path); _ -> Nothing
-            | otherwise -> Nothing
-        _ -> Nothing
+    parseFields fields = case fields of
+        ["A", path]         -> Just (Added path)
+        ["D", path]         -> Just (Deleted path)
+        ["M", path]         -> Just (Modified path)
+        ['R' : _, old, new] -> Just (Renamed old new)
+        ['C' : _, old, new] -> Just (Copied old new)
+        _                   -> Nothing
 
--- | Get the list of file changes between two commits.
+    splitTabs str = case break (== '\t') str of
+        (field, _ : rest) -> field : splitTabs rest
+        (field, [])       -> [field]
+
+-- | Get the list of file changes between two commits, without subrepos.
 getDiffNameStatus :: String -> String -> IO [NameStatusChange]
 getDiffNameStatus oldHead newHead = do
-    (code, out, _) <- runGitWithOutput ["diff", "-M", "--name-status", oldHead, newHead]
+    (code, out, _) <- runGitWithOutput ["diff", "-M", "--name-status", "--ignore-submodules=all", oldHead, newHead]
     pure $ case code of
         ExitSuccess -> parseNameStatusOutput out
         _ -> []
 
--- | Get all file paths at a given commit. Used when there's no old HEAD to diff against.
+-- | Get all file paths at a given commit, without subrepos. Used when there's no old HEAD to diff against.
 getFilesAtCommit :: String -> IO [FilePath]
 getFilesAtCommit gitRef = do
-    (code, out, _) <- runGitWithOutput ["ls-tree", "-r", "--name-only", gitRef]
+    (code, out, _) <- runGitWithOutput ["ls-tree", "-r", gitRef]
     pure $ case code of
-        ExitSuccess -> filter (not . null) (lines out)
+        ExitSuccess -> parseLsTreeFiles out
         _ -> []
 
 -- | Run a git command targeting a specific index path (for filesystem remotes).

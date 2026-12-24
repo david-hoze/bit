@@ -3,8 +3,8 @@
 #
 # The scanner treats directories containing .git/ or .bit/ as opaque
 # boundaries and does not descend into them. To register a subrepo with
-# the parent, use `bit add <path>` which moves the .git/ directory to
-# .bit/index/ and lets git create the 160000 entry.
+# the parent, use `bit add <path>` which puts a gitlink to the child's git
+# directory in .bit/index/ and lets git create the 160000 entry.
 # .git DIRECTORIES inside subdirectories make the entire subdirectory an
 # opaque boundary for the scanner. .git files (gitlinks) in already-
 # registered submodules are still allowed through.
@@ -54,7 +54,7 @@ cd test/cli/output/work_submodule && bit add top.txt
 <<<
 >>>= 0
 
-# ---- bit add sub registers the subrepo (moves .real to index, git sees it) ----
+# ---- bit add sub registers the subrepo (git sees .real through a gitlink in the index) ----
 # Note: sub has .git file (gitlink) not directory, and .real/ directory.
 # The scanner treats sub/ as having a gitlink, not a .git/ directory, so
 # sub/ is NOT a subrepo boundary. The gitlink file is allowed through.
@@ -66,6 +66,13 @@ cd test/cli/output/work_submodule && bit add sub
 cd test/cli/output/work_submodule && bit ls-files --stage sub
 <<<
 >>> /160000/
+>>>= 0
+
+# ---- The child still works ----
+cd test/cli/output/work_submodule/sub && test -d .real && git log --format=%s
+<<<
+>>>
+first
 >>>= 0
 
 # ---- Commit the submodule entry ----
@@ -84,7 +91,7 @@ cd test/cli/output/work_submodule && mkdir nested && cd nested && git init && ec
 >>> /.*[Ii]nitialized.*/
 >>>= 0
 
-# ---- bit add nested registers as subrepo (moves .git/ to index) ----
+# ---- bit add nested registers as subrepo ----
 cd test/cli/output/work_submodule && bit add nested
 <<<
 >>>= 0
