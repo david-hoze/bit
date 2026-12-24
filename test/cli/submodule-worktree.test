@@ -1,0 +1,155 @@
+# =============================================================================
+# Submodule Worktree - children of `bit submodule` are ordinary submodules
+#
+# Covers:
+# - a child sees its own edits, and can commit them
+# - .gitmodules reaches the working directory and survives a commit
+# - adding a second child leaves edits in the first alone
+# - foreach, update, and deinit act on the user's files
+# - a second repo can pull the parent and fetch the child
+# - children set up by bit v0.1.4 or older are repaired
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_smwt 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: SETUP
+# ======================================================================
+
+mkdir -p test/cli/output/work_smwt/src test/cli/output/work_smwt/repo test/cli/output/work_smwt/remote && cd test/cli/output/work_smwt/src && git init -q && echo one > f.txt && git add f.txt && git commit -q -m one && echo two > f.txt && git commit -q -a -m two
+<<<
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && bit init && echo top > top.txt && bit add top.txt && bit commit -m top
+<<<
+>>> /1 file changed/
+>>>= 0
+
+# ======================================================================
+# SECTION 2: ADD, EDIT, COMMIT
+# ======================================================================
+
+SRC=$(cd test/cli/output/work_smwt/src && (pwd -W 2>/dev/null || pwd)) && cd test/cli/output/work_smwt/repo && bit submodule add "$SRC" m1 && bit commit -q -m "Add m1" && cat .gitmodules
+<<<
+>>> /path = m1/
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && bit status --short && grep -c path .gitmodules
+<<<
+>>>
+1
+>>>= 0
+
+cd test/cli/output/work_smwt/repo/m1 && git status --short && echo edited > f.txt && git status --short
+<<<
+>>>
+ M f.txt
+>>>= 0
+
+# ---- A second child, added from a subdirectory, leaves the edit alone ----
+SRC=$(cd test/cli/output/work_smwt/src && (pwd -W 2>/dev/null || pwd)) && mkdir test/cli/output/work_smwt/repo/dir && cd test/cli/output/work_smwt/repo/dir && bit submodule add "$SRC" m2 && cat m2/f.txt ../m1/f.txt
+<<<
+>>>
+two
+edited
+>>>= 0
+
+cd test/cli/output/work_smwt/repo/m1 && git commit -q -a -m edited && git status --short && cd .. && bit add m1 && bit commit -q -m "Bump m1, add m2" && bit status --short && bit ls-files --stage | grep -c ^160000
+<<<
+>>>
+2
+>>>= 0
+
+# ======================================================================
+# SECTION 3: FOREACH, UPDATE, DEINIT
+# ======================================================================
+
+cd test/cli/output/work_smwt/repo && bit submodule foreach --quiet "cat f.txt"
+<<<
+>>>
+two
+edited
+>>>= 0
+
+# ---- update puts the recorded commit back in the user's files ----
+cd test/cli/output/work_smwt/repo && git -C m1 checkout -q HEAD~2 && cat m1/f.txt && bit submodule --quiet update && cat m1/f.txt && git -C m1 status --short
+<<<
+>>>
+one
+edited
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && echo unsaved > dir/m2/f.txt && bit submodule deinit dir/m2
+<<<
+>>>2 /contains local modifications/
+>>>= !0
+
+cat test/cli/output/work_smwt/repo/dir/m2/f.txt
+<<<
+>>>
+unsaved
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && git -C dir/m2 checkout -q f.txt && bit submodule --quiet deinit dir/m2 && ls -A dir/m2 && bit status --short
+<<<
+>>>
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && bit submodule --quiet update --init dir/m2 && cat dir/m2/f.txt && git -C dir/m2 status --short
+<<<
+>>>
+two
+>>>= 0
+
+# ======================================================================
+# SECTION 4: ANOTHER REPO FETCHES THE CHILD
+# ======================================================================
+
+cd test/cli/output/work_smwt/repo && bit verify 2>/dev/null && bit remote add origin ../remote && bit push -u origin
+<<<
+>>> /Push complete/
+>>>= 0
+
+mkdir test/cli/output/work_smwt/repo2 && cd test/cli/output/work_smwt/repo2 && bit init && bit remote add origin ../remote && bit pull origin
+<<<
+>>>= 0
+
+cd test/cli/output/work_smwt/repo2 && bit submodule --quiet update --init dir/m2 && cat dir/m2/f.txt && git -C dir/m2 status --short
+<<<
+>>>
+two
+>>>= 0
+
+# ======================================================================
+# SECTION 5: REPAIR A CHILD SET UP BY BIT v0.1.4
+# ======================================================================
+
+# ---- Recreate the old state, with an edit in the child ----
+cd test/cli/output/work_smwt/repo && git config --file .bit/index/.git/modules/m1/config core.worktree ../../../m1 && rm .gitmodules .bit/index/.gitmodules && echo later > m1/f.txt && git -C m1 status --short
+<<<
+>>>
+ D f.txt
+>>>= 0
+
+cd test/cli/output/work_smwt/repo && bit submodule --quiet status >/dev/null && git -C m1 status --short && cat m1/f.txt && grep -c path .gitmodules
+<<<
+>>>
+ M f.txt
+later
+2
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_smwt 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
