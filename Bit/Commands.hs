@@ -814,11 +814,8 @@ runCommand args = do
         -- ── Full scanned env (needs working directory state) ─
         ("add":rest)                    -> do
             scanAndWrite
-            Submodule.detectAndHandleSubrepo cwd bitDir prefix rest
-            code <- Bit.add prefix rest
-            when (code == ExitSuccess) $
-                Submodule.syncGitlinksBack cwd bitDir rest
-            exitWith code
+            Submodule.registerSubrepos cwd bitDir prefix rest
+            Bit.add prefix rest >>= exitWith
         ("commit":rest)                 -> do
             scanAndWrite
             Bit.commit prefix rest >>= exitWith

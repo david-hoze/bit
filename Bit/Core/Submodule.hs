@@ -1,20 +1,21 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Bit.Core.Submodule
-  ( detectAndHandleSubrepo
-  , syncGitlinksBack
+  ( registerSubrepos
   , syncSubmoduleToWorkingDirectory
   , rewriteGitlinkPath
   , submodule
   ) where
 
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath ((</>), isAbsolute, joinPath, makeRelative, normalise, splitDirectories)
+import System.IO (hPutStrLn, stderr)
 import System.Exit (ExitCode(..))
 import qualified System.Directory as Dir
 import qualified Bit.Git.Run as Git
-import Data.List (isPrefixOf, isInfixOf)
+import Bit.Utils (atomicWriteFileStr, toPosix)
+import Data.List (foldl', isPrefixOf, isInfixOf)
 import System.Environment (lookupEnv)
-import Control.Monad (when, forM_)
+import Control.Monad (when, forM_, void)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
@@ -24,140 +25,95 @@ import Control.Exception (catch, IOException)
 -- Flow 1: Working Directory → Index (bit add <path>)
 -- ============================================================================
 
--- | Detect and handle git/bit subrepos in the paths being added.
--- Called from the bit add flow after scanAndWrite and before Bit.add.
--- For each path arg that is a git subrepo (has .git/ dir) or bit subrepo
--- (has .bit/ dir), moves the child's git directory into .bit/index/ so
--- that git can detect it as a nested repo and create a 160000 entry.
--- After Bit.add completes, syncGitlinksBack should be called to rewrite
--- the gitlink for the working directory.
-detectAndHandleSubrepo :: FilePath -> FilePath -> FilePath -> [String] -> IO ()
-detectAndHandleSubrepo cwd bitDir _prefix args = do
-    junction <- lookupEnv "BIT_GIT_JUNCTION"
-    case junction of
-        Just "1" -> detectAndHandleSubrepoJunction cwd bitDir args
-        _ -> detectAndHandleSubrepo' cwd bitDir args
-
--- | Junction mode: subrepos created with bit init have a .git junction pointing
--- to .bit/index/.git/. To register them as submodules, remove the junction and
--- move the real git dir into the parent's .bit/index/ so git can detect it.
-detectAndHandleSubrepoJunction :: FilePath -> FilePath -> [String] -> IO ()
-detectAndHandleSubrepoJunction cwd bitDir args = do
-    let paths = filter (not . ("-" `isPrefixOf`)) args
-    forM_ paths $ \p -> do
-        let fullPath = if isAbsolute p then p else cwd </> p
-        let isRepoRoot = p == "." || fullPath == cwd
-        when (not isRepoRoot) $ do
-            let gitPath = fullPath </> ".git"
-            -- Check for .git junction (created by bit init in junction mode)
-            isJunction <- Dir.pathIsSymbolicLink gitPath
-                `catch` \(_ :: IOException) -> pure False
-            when isJunction $ do
-                -- The junction points to .bit/index/.git/. Move the real git dir
-                -- into the parent's .bit/index/ and remove the junction.
-                let realGitDir = fullPath </> ".bit" </> "index" </> ".git"
-                let indexTarget = bitDir </> "index" </> p </> ".git"
-                realExists <- Dir.doesDirectoryExist realGitDir
-                targetExists <- Dir.doesDirectoryExist indexTarget
-                when (realExists && not targetExists) $ do
-                    Dir.createDirectoryIfMissing True (takeDirectory indexTarget)
-                    Dir.renameDirectory realGitDir indexTarget
-                -- Remove the junction so scanner can descend into the directory
-                Dir.removeDirectoryLink gitPath
-                    `catch` \(_ :: IOException) -> pure ()
+-- | Make the git and bit subrepos among the @bit add@ path args visible to the
+-- parent's index. Called after scanAndWrite and before Bit.add.
+--
+-- The child's git directory is never moved: the index copy of the child gets a
+-- gitlink file pointing at it, which is all @git add@ needs to record a 160000
+-- entry, now and after later commits in the child.
+registerSubrepos :: FilePath -> FilePath -> FilePath -> [String] -> IO ()
+registerSubrepos cwd bitDir prefix args =
+    forM_ (filter (not . ("-" `isPrefixOf`)) args) $ \arg ->
+        case relativeToRoot arg of
+            Nothing  -> pure ()
+            Just rel -> do
+                hasGit <- Dir.doesPathExist (cwd </> rel </> ".git")
+                hasBit <- Dir.doesDirectoryExist (cwd </> rel </> ".bit")
+                -- A bit subrepo's git directory lives in its .bit/index
+                registerSubrepo cwd (bitDir </> "index") $
+                    if hasBit && not hasGit then rel </> ".bit" </> "index" else rel
   where
-    isAbsolute ('/':_) = True
-    isAbsolute (_:':':_) = True
-    isAbsolute _ = False
+    -- Path of an arg relative to the repo root; Nothing for the root itself
+    -- (the current repo, not a subrepo) and for paths outside it.
+    relativeToRoot arg =
+        case collapseDots (makeRelative cwd (cwd </> prefix </> arg)) of
+            rel | rel == "." || isAbsolute rel || ".." `elem` splitDirectories rel -> Nothing
+                | otherwise -> Just rel
 
-detectAndHandleSubrepo' :: FilePath -> FilePath -> [String] -> IO ()
-detectAndHandleSubrepo' cwd bitDir args = do
-    let paths = filter (not . ("-" `isPrefixOf`)) args
-    forM_ paths $ \p -> do
-        let fullPath = if isAbsolute p then p else cwd </> p
-        -- Skip the repo root itself — "." or cwd is the current bit repo, not a subrepo.
-        -- Without this guard, "bit add ." would see cwd/.bit and try to move
-        -- .bit/index/.git, destroying the repository.
-        let isRepoRoot = p == "." || fullPath == cwd
-        when (not isRepoRoot) $ do
-          -- Git subrepo — has .git/ directory
-          hasGitDir <- Dir.doesDirectoryExist (fullPath </> ".git")
-          -- Git subrepo with gitlink — has .git file pointing to actual git dir
-          hasGitFile <- Dir.doesFileExist (fullPath </> ".git")
-          when hasGitDir $ do
-              let indexTarget = bitDir </> "index" </> p </> ".git"
-              targetExists <- Dir.doesDirectoryExist indexTarget
-              when (not targetExists) $ do
-                  Dir.createDirectoryIfMissing True (takeDirectory indexTarget)
-                  Dir.renameDirectory (fullPath </> ".git") indexTarget
-          -- Gitlink file: resolve the real git dir and move it to index
-          when (hasGitFile && not hasGitDir) $ do
-              let gitlinkPath = fullPath </> ".git"
-              mGitdir <- readGitlinkContent gitlinkPath
-              case mGitdir of
-                  Just gitdir -> do
-                      -- Resolve relative gitdir path against the submodule directory
-                      let realGitDir = if isAbsolute gitdir then gitdir
-                                       else fullPath </> gitdir
-                      realExists <- Dir.doesDirectoryExist realGitDir
-                      when realExists $ do
-                          let indexTarget = bitDir </> "index" </> p </> ".git"
-                          targetExists <- Dir.doesDirectoryExist indexTarget
-                          when (not targetExists) $ do
-                              Dir.createDirectoryIfMissing True (takeDirectory indexTarget)
-                              Dir.renameDirectory realGitDir indexTarget
-                              -- Remove the gitlink file so scanner can descend
-                              Dir.removeFile gitlinkPath
-                  Nothing -> pure ()
+-- | Point @<indexRoot>/<rel>/.git@ at the git directory of @<cwd>/<rel>@.
+-- Does nothing if there is no git directory there.
+registerSubrepo :: FilePath -> FilePath -> FilePath -> IO ()
+registerSubrepo cwd indexRoot rel = do
+    let workDir  = cwd </> rel
+        indexDir = indexRoot </> rel
+        indexGit = indexDir </> ".git"
+    -- bit up to v0.1.3 moved the child's git directory into the parent's index
+    -- and left the child without one. Give it back.
+    stranded <- Dir.doesDirectoryExist indexGit
+    workExists <- Dir.doesDirectoryExist workDir
+    workHasGit <- Dir.doesPathExist (workDir </> ".git")
+    when (stranded && workExists && not workHasGit) $ do
+        Dir.renameDirectory indexGit (workDir </> ".git")
+        hPutStrLn stderr $ "Restored the git history of subrepo '" ++ toPosix rel ++ "'."
+    mWorkGit <- resolveGitDir workDir
+    mIndexGit <- resolveGitDir indexDir
+    case (mWorkGit, mIndexGit) of
+        (Just workGit, Nothing) -> do
+            Dir.createDirectoryIfMissing True indexDir
+            from <- Dir.makeAbsolute indexDir
+            to <- Dir.makeAbsolute workGit
+            atomicWriteFileStr indexGit ("gitdir: " ++ toPosix (relativePath from to) ++ "\n")
+            -- The index copy holds no files, so git would always call the child
+            -- modified. Report only new commits in it.
+            void $ Git.runGitAt indexRoot ["config", "diff.ignoreSubmodules", "dirty"]
+        _ -> pure ()
 
-          -- Bit subrepo — has .bit/ directory with index/.git/
-          hasBitDir <- Dir.doesDirectoryExist (fullPath </> ".bit")
-          when (hasBitDir && not hasGitDir) $ do
-              let childGit = fullPath </> ".bit" </> "index" </> ".git"
-              hasChildGit <- Dir.doesDirectoryExist childGit
-              when hasChildGit $ do
-                  let indexTarget = bitDir </> "index" </> p </> ".bit" </> "index" </> ".git"
-                  targetExists <- Dir.doesDirectoryExist indexTarget
-                  when (not targetExists) $ do
-                      Dir.createDirectoryIfMissing True (takeDirectory indexTarget)
-                      Dir.renameDirectory childGit indexTarget
+-- | The git directory of a repo: its @.git@ directory, or the existing directory
+-- its @.git@ gitlink file points to.
+resolveGitDir :: FilePath -> IO (Maybe FilePath)
+resolveGitDir dir = do
+    let dotGit = dir </> ".git"
+    isDir <- Dir.doesDirectoryExist dotGit
+    isFile <- Dir.doesFileExist dotGit
+    if isDir
+        then pure (Just dotGit)
+        else if not isFile
+            then pure Nothing
+            else do
+                mTarget <- fmap (dir </>) <$> readGitlinkContent dotGit
+                exists <- maybe (pure False) Dir.doesDirectoryExist mTarget
+                pure (if exists then mTarget else Nothing)
+
+-- | Resolve @.@ and @..@ components textually.
+collapseDots :: FilePath -> FilePath
+collapseDots = join' . reverse . foldl' step [] . splitDirectories . normalise
   where
-    isAbsolute ('/':_) = True
-    isAbsolute (_:':':_) = True  -- Windows drive letter
-    isAbsolute _ = False
+    step acc "."  = acc
+    step (c:cs) ".." | c /= ".." = cs
+    step acc c    = c : acc
+    join' [] = "."
+    join' cs = joinPath cs
 
--- | After bit add, rewrite gitlink files created by git back to the
--- working directory. Flow 1 step 4: only the gitlink needs updating;
--- the working directory already has the correct content.
-syncGitlinksBack :: FilePath -> FilePath -> [String] -> IO ()
-syncGitlinksBack cwd bitDir args = do
-    let paths = filter (\p -> p /= "." && not ("-" `isPrefixOf` p)) args
-    forM_ paths $ \p -> do
-        -- Git subrepo: check .bit/index/<path>/.git
-        let indexGitlink = bitDir </> "index" </> p </> ".git"
-        isFile <- Dir.doesFileExist indexGitlink
-        when isFile $ do
-            content <- readGitlinkContent indexGitlink
-            case content of
-                Just gitdirLine -> do
-                    let rewritten = rewriteGitlinkPath gitdirLine
-                    let workingGitlink = cwd </> p </> ".git"
-                    Dir.createDirectoryIfMissing True (takeDirectory workingGitlink)
-                    BS.writeFile workingGitlink (encodeUtf8 (T.pack ("gitdir: " ++ rewritten ++ "\n")))
-                Nothing -> pure ()
-
-        -- Bit subrepo: check .bit/index/<path>/.bit/index/.git
-        let indexBitGitlink = bitDir </> "index" </> p </> ".bit" </> "index" </> ".git"
-        isBitFile <- Dir.doesFileExist indexBitGitlink
-        when isBitFile $ do
-            content <- readGitlinkContent indexBitGitlink
-            case content of
-                Just gitdirLine -> do
-                    let rewritten = rewriteGitlinkPath gitdirLine
-                    let workingGitlink = cwd </> p </> ".bit" </> "index" </> ".git"
-                    Dir.createDirectoryIfMissing True (takeDirectory workingGitlink)
-                    BS.writeFile workingGitlink (encodeUtf8 (T.pack ("gitdir: " ++ rewritten ++ "\n")))
-                Nothing -> pure ()
+-- | Path from one absolute directory to another absolute path. Falls back to the
+-- absolute target when they share no root (different Windows drives).
+relativePath :: FilePath -> FilePath -> FilePath
+relativePath from to = go (parts from) (parts to)
+  where
+    parts = splitDirectories . collapseDots
+    go (a:as) (b:bs) | a == b = goShared as bs
+    go _ _ = to
+    goShared (a:as) (b:bs) | a == b = goShared as bs
+    goShared as bs = joinPath (map (const "..") as ++ bs)
 
 -- ============================================================================
 -- Flow 2: Index → Working Directory (bit submodule commands)

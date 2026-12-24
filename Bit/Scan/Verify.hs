@@ -157,10 +157,10 @@ loadMetadata (FromCommit commitHash) _concurrency = do
   -- ls-tree at ROOT level (no prefix!) to enumerate all files
   indexDir <- Git.getIndexPath
   (code, out, _) <- Git.spawnGit
-    [ "-C", indexDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", commitHash ]
+    [ "-C", indexDir, "-c", "core.quotePath=false", "ls-tree", "-r", commitHash ]
   case code of
     ExitSuccess -> do
-      let paths = filter isUserFile $ filter (not . null) $ lines out
+      let paths = filter isUserFile (Git.parseLsTreeFiles out)
       mapM (readEntryFromCommit commitHash) paths
     _ -> pure []
 
@@ -264,9 +264,9 @@ findIssuesFromScan root entries = do
         | otherwise               = []
 
   -- 5. Also check for missing files: committed paths not in working tree
-  (lsCode, lsOut, _) <- Git.runGitAt indexDir ["ls-tree", "-r", "--name-only", "HEAD"]
+  (lsCode, lsOut, _) <- Git.runGitAt indexDir ["ls-tree", "-r", "HEAD"]
   let committedPaths
-        | lsCode == ExitSuccess = filter isUserFile $ filter (not . null) (lines lsOut)
+        | lsCode == ExitSuccess = filter isUserFile (Git.parseLsTreeFiles lsOut)
         | otherwise             = []
 
   -- 6. Build issues from changed files (hash mismatches)

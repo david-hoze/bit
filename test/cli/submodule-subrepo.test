@@ -2,8 +2,8 @@
 # Submodule Subrepo - Verify bit handles git subrepos and submodule commands
 #
 # Tests:
-# - Case 1: git subrepo (dir with .git/ dir) via bit add — moves .git/ to
-#   index, git creates 160000 entry
+# - Case 1: git subrepo (dir with .git/ dir) via bit add — .git/ stays in the
+#   child, the index gets a gitlink to it, git creates 160000 entry
 # - Case 3: bit submodule add — delegates to git, syncs files back with
 #   gitlink path rewriting
 # - bit submodule status — read-only command routing
@@ -60,23 +60,23 @@ test -d test/cli/output/work_subrepo/sub/.git && echo is_directory || echo not_d
 is_directory
 >>>= 0
 
-# ---- bit add should move .git/ to index and create 160000 entry ----
+# ---- bit add should create a 160000 entry ----
 cd test/cli/output/work_subrepo && bit add sub
 <<<
 >>>= 0
 
-# ---- After bit add, the .git/ dir was moved to index — no .git in working dir ----
-test -e test/cli/output/work_subrepo/sub/.git && echo exists || echo gone
+# ---- The child keeps its .git/ dir and its history ----
+cd test/cli/output/work_subrepo/sub && test -d .git && git log --format=%s
 <<<
 >>>
-gone
+first
 >>>= 0
 
-# ---- The .git dir should exist in .bit/index/sub/.git (as a directory) ----
-test -d test/cli/output/work_subrepo/.bit/index/sub/.git && echo in_index || echo missing
+# ---- The index has a gitlink file pointing at it ----
+cat test/cli/output/work_subrepo/.bit/index/sub/.git
 <<<
 >>>
-in_index
+gitdir: ../../../sub/.git
 >>>= 0
 
 # ---- Verify git sees mode 160000 for the subrepo ----

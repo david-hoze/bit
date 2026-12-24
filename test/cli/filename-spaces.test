@@ -1,0 +1,107 @@
+# =============================================================================
+# File Names With Spaces - push and pull must use the whole name
+#
+# From the second push on, bit derives what to copy from `git diff
+# --name-status`. Splitting that output on spaces cut "two words.bin" to "two",
+# and the push was refused because "two" does not exist.
+#
+# Covers add, modify, rename and delete, pushed and then pulled.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_spaces_a test/cli/output/work_spaces_b test/cli/output/remote_spaces 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: SETUP - first push, second clone of the repo
+# ======================================================================
+
+mkdir -p test/cli/output/work_spaces_a test/cli/output/work_spaces_b test/cli/output/remote_spaces && cd test/cli/output/work_spaces_a && bit init && echo first > a.txt && bit add a.txt && bit commit -m first && bit remote add origin ../remote_spaces && bit push -u origin
+<<<
+>>> /Push complete/
+>>>= 0
+
+cd test/cli/output/work_spaces_b && bit init && bit remote add origin ../remote_spaces && bit pull origin
+<<<
+>>>= 0
+
+cat test/cli/output/work_spaces_b/a.txt
+<<<
+>>>
+first
+>>>= 0
+
+# ======================================================================
+# SECTION 2: ADD
+# ======================================================================
+
+cd test/cli/output/work_spaces_a && head -c 3000 /dev/urandom > "two words.bin" && echo one > "my notes.txt" && bit add . && bit commit -m add && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+cd test/cli/output && cmp "work_spaces_a/two words.bin" "remote_spaces/two words.bin" && cat "remote_spaces/my notes.txt"
+<<<
+>>>
+one
+>>>= 0
+
+cd test/cli/output/work_spaces_b && bit pull origin
+<<<
+>>>= 0
+
+cd test/cli/output && cmp "work_spaces_a/two words.bin" "work_spaces_b/two words.bin" && cat "work_spaces_b/my notes.txt"
+<<<
+>>>
+one
+>>>= 0
+
+# ======================================================================
+# SECTION 3: MODIFY, RENAME, DELETE
+# ======================================================================
+
+cd test/cli/output/work_spaces_a && echo two > "my notes.txt" && bit add . && bit commit -m modify && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+cat "test/cli/output/remote_spaces/my notes.txt"
+<<<
+>>>
+two
+>>>= 0
+
+cd test/cli/output/work_spaces_a && mv "two words.bin" "three more words.bin" && bit add -A && bit commit -m rename && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+cd test/cli/output && cmp "work_spaces_a/three more words.bin" "remote_spaces/three more words.bin" && test ! -e "remote_spaces/two words.bin" && echo renamed
+<<<
+>>>
+renamed
+>>>= 0
+
+cd test/cli/output/work_spaces_a && rm "my notes.txt" && bit add -A && bit commit -m delete && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+test ! -e "test/cli/output/remote_spaces/my notes.txt" && echo deleted
+<<<
+>>>
+deleted
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_spaces_a test/cli/output/work_spaces_b test/cli/output/remote_spaces 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
