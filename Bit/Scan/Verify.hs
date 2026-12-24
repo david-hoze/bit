@@ -155,8 +155,13 @@ loadMetadata (FromFilesystem indexDir) concurrency = do
       runConcurrently (Parallel bound) (readEntryFromFilesystem indexDir) userPaths
 
 loadMetadata (FromCommit commitHash) _concurrency = do
-  -- ls-tree at ROOT level (no prefix!) to enumerate all files
   indexDir <- Git.getIndexPath
+  loadCommitMetadata indexDir commitHash
+
+-- | Load metadata entries from a commit in the given .bit/index repo.
+loadCommitMetadata :: FilePath -> String -> IO [MetadataEntry]
+loadCommitMetadata indexDir commitHash = do
+  -- ls-tree at ROOT level (no prefix!) to enumerate all files
   (code, out, _) <- Git.spawnGit
     [ "-C", indexDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", commitHash ]
   case code of
@@ -215,12 +220,13 @@ loadBinaryMetadata indexDir concurrency =
 loadCommittedBinaryMetadata :: FilePath -> IO [BinaryFileMeta]
 loadCommittedBinaryMetadata = fmap binaryEntries . loadCommittedEntries
 
--- | Load all metadata entries from the HEAD of a .bit/index repo.
+-- | Load all metadata entries from the HEAD of a .bit/index repo. That can be a
+-- remote's repo, with commits the local one does not have.
 loadCommittedEntries :: FilePath -> IO [MetadataEntry]
 loadCommittedEntries indexDir = do
   (code, out, _) <- Git.runGitAt indexDir ["rev-parse", "HEAD"]
   case code of
-    ExitSuccess -> loadMetadata (FromCommit (filter (not . isSpace) out)) Sequential
+    ExitSuccess -> loadCommitMetadata indexDir (filter (not . isSpace) out)
     _ -> pure []
 
 -- | Extract text-only entry paths.
