@@ -1,0 +1,44 @@
+# =============================================================================
+# Verify Remote Ahead - size check of a remote with commits we do not have
+#
+# Checking by size read the remote's commit from the local repo. If that commit
+# was not there, no file was compared and damaged files were reported as OK.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_ahead_a test/cli/output/work_ahead_b test/cli/output/remote_ahead 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ---- Repo A pushes one file ----
+mkdir -p test/cli/output/work_ahead_a test/cli/output/work_ahead_b test/cli/output/remote_ahead && cd test/cli/output/work_ahead_a && bit init && head -c 3000 /dev/urandom > one.bin && bit add . && bit commit -m one && bit remote add usb ../remote_ahead && bit push -u usb
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- Repo B pushes another, which A does not know about ----
+cd test/cli/output/work_ahead_b && bit init && bit remote add usb ../remote_ahead && bit pull usb && head -c 3000 /dev/urandom > two.bin && bit add . && bit commit -m two && bit push -u usb
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- From A, the intact remote is fine and both files are checked ----
+cd test/cli/output/work_ahead_a && bit --remote usb verify --size-only --no-repair
+<<<
+>>> /\[OK\] All 2 files match metadata.*2 by size only/
+>>>= 0
+
+# ---- From A, a damaged file is found ----
+echo cut > test/cli/output/remote_ahead/two.bin && cd test/cli/output/work_ahead_a && bit --remote usb verify --size-only --no-repair
+<<<
+>>>2 /Size mismatch: two\.bin/
+>>>= 1
+
+# ---- CLEANUP ----
+rm -rf test/cli/output/work_ahead_a test/cli/output/work_ahead_b test/cli/output/remote_ahead 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

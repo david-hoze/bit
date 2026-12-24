@@ -50,6 +50,7 @@ module Bit.Git.Run
     , readFileFromRef
     , listFilesInRef
     , parseLsTreeFiles
+    , parseLsTreeSizes
     , fsck
     , hasStagedChanges
     , getDiffNameStatus
@@ -71,7 +72,8 @@ module Bit.Git.Run
     , withOwnershipFix
     ) where
 
-import Data.Maybe (mapMaybe, listToMaybe)
+import Text.Read (readMaybe)
+import Data.Maybe (fromMaybe, mapMaybe, listToMaybe)
 
 import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess,
                        StdStream(..), std_in, std_out, std_err)
@@ -615,11 +617,26 @@ readFileFromRef gitRef path = do
 -- (160000 "commit" entries) are skipped: they are pointers to a commit in another
 -- repo, with no file of their own to verify or copy.
 parseLsTreeFiles :: String -> [FilePath]
-parseLsTreeFiles out =
-    [ path
+parseLsTreeFiles = map snd . parseLsTree
+
+-- | Like 'parseLsTreeFiles' for @git ls-tree -r -l@, with the size of each file.
+-- The size is 0 if git does not know it.
+parseLsTreeSizes :: String -> [(FilePath, Integer)]
+parseLsTreeSizes out =
+    -- seq: an unevaluated size would hold on to the text of the whole line
+    [ size `seq` (path, size)
+    | (fields, path) <- parseLsTree out
+    , let size = fromMaybe 0 (listToMaybe (drop 3 fields) >>= readMaybe)
+    ]
+
+-- | The fields before the tab (mode, type, hash, ...) and the path of each file.
+parseLsTree :: String -> [([String], FilePath)]
+parseLsTree out =
+    [ (fields, path)
     | line <- lines out
     , (meta, '\t' : path) <- [break (== '\t') line]
-    , (_mode : objType : _) <- [words meta]
+    , let fields = words meta
+    , _mode : objType : _ <- [fields]
     , objType /= "commit"
     , not (null path)
     ]
