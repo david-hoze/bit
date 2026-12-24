@@ -1,9 +1,5 @@
-{-# LANGUAGE ScopedTypeVariables #-}
-
 module Bit.Core.Submodule
   ( registerSubrepos
-  , syncSubmoduleToWorkingDirectory
-  , rewriteGitlinkPath
   , submodule
   ) where
 
@@ -13,13 +9,14 @@ import System.Exit (ExitCode(..))
 import qualified System.Directory as Dir
 import qualified Bit.Git.Run as Git
 import Bit.Utils (atomicWriteFileStr, toPosix)
-import Data.List (foldl', isPrefixOf, isInfixOf)
+import Data.List (foldl', isPrefixOf)
 import System.Environment (lookupEnv)
-import Control.Monad (when, forM_, void)
+import Control.Monad (when, unless, forM_, void)
+import Data.Foldable (traverse_)
+import Data.Maybe (isJust)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
-import Data.Text.Encoding (decodeUtf8', encodeUtf8)
-import Control.Exception (catch, IOException)
+import Data.Text.Encoding (decodeUtf8')
 
 -- ============================================================================
 -- Flow 1: Working Directory → Index (bit add <path>)
@@ -73,10 +70,11 @@ registerSubrepo cwd indexRoot rel = do
             from <- Dir.makeAbsolute indexDir
             to <- Dir.makeAbsolute workGit
             atomicWriteFileStr indexGit ("gitdir: " ++ toPosix (relativePath from to) ++ "\n")
-            -- The index copy holds no files, so git would always call the child
-            -- modified. Report only new commits in it.
-            void $ Git.runGitAt indexRoot ["config", "diff.ignoreSubmodules", "dirty"]
         _ -> pure ()
+    -- The index copy of a child holds no files, so git could always call the
+    -- child modified. Report only new commits in it.
+    when (isJust mWorkGit) $
+        void $ Git.runGitAt indexRoot ["config", "diff.ignoreSubmodules", "dirty"]
 
 -- | The git directory of a repo: its @.git@ directory, or the existing directory
 -- its @.git@ gitlink file points to.
@@ -116,70 +114,66 @@ relativePath from to = go (parts from) (parts to)
     goShared as bs = joinPath (map (const "..") as ++ bs)
 
 -- ============================================================================
--- Flow 2: Index → Working Directory (bit submodule commands)
+-- Flow 2: bit submodule commands
 -- ============================================================================
 
 -- | Handle `bit submodule <args>` command.
--- Routes to git -C .bit/index submodule <args> and for mutating subcommands,
--- calls syncSubmoduleToWorkingDirectory to destructively replace the
--- working directory copy.
+--
+-- Runs git submodule on the parent's index repo with the user's directory as the
+-- work tree, so git itself clones, updates and clears the children where the
+-- user works on them. Afterwards the index gets the new .gitmodules and a gitlink
+-- to each child, as for @bit add <child>@.
+--
 -- Passes -c protocol.file.allow=always so local file:// clones work
 -- with modern git versions that block file transport by default.
-submodule :: FilePath -> FilePath -> [String] -> IO ExitCode
-submodule cwd bitDir args = do
-    let indexPath = bitDir </> "index"
-    code <- Git.runGitRawAt indexPath
-        ("-c" : "protocol.file.allow=always" : "submodule" : args)
-    -- After mutating subcommands, destructively replace working directory.
-    -- Skip in junction mode — git operates on .bit/index/ directly via the
-    -- junction, so there's no separate working directory to sync.
+submodule :: FilePath -> FilePath -> FilePath -> [String] -> IO ExitCode
+submodule cwd bitDir prefix args = do
+    root <- Dir.makeAbsolute cwd
+    indexRoot <- Dir.makeAbsolute (bitDir </> "index")
+    let allowFile = ["-c", "protocol.file.allow=always"]
+        inWorkTree = ["--git-dir=" ++ (indexRoot </> ".git"), "--work-tree=" ++ root]
     junction <- lookupEnv "BIT_GIT_JUNCTION"
-    when (code == ExitSuccess && isMutatingSubcommand args && junction /= Just "1") $
-        syncSubmoduleToWorkingDirectory cwd bitDir
-    pure code
-  where
-    isMutatingSubcommand ("add":_) = True
-    isMutatingSubcommand ("update":_) = True
-    isMutatingSubcommand ("deinit":_) = True
-    isMutatingSubcommand ("foreach":_) = True
-    isMutatingSubcommand _ = False
+    case junction of
+        -- .bit/index is the working directory's own repo: nothing to redirect
+        Just "1" -> Git.runGitRawAt indexRoot (allowFile ++ "submodule" : args)
+        _ -> do
+            repairSubmodules root indexRoot inWorkTree
+            code <- Git.runGitRawAt (root </> prefix)
+                (allowFile ++ inWorkTree ++ "submodule" : args)
+            -- Also after a failure: git may have handled some of the children
+            linkSubmodules root indexRoot
+            pure code
 
--- | Destructively replace working directory submodule content from .bit/index/.
--- For each submodule path in .gitmodules:
--- 1. Delete <submodule-path>/ in the working directory entirely
--- 2. Replace it with the contents of .bit/index/<submodule-path>/
--- 3. Copy the gitlink file with the path rewrite applied
---
--- The index copy is the source of truth; the working directory is overwritten.
-syncSubmoduleToWorkingDirectory :: FilePath -> FilePath -> IO ()
-syncSubmoduleToWorkingDirectory cwd bitDir = do
-    let gitmodulesPath = bitDir </> "index" </> ".gitmodules"
-    subPaths <- parseGitmodulesSubmodulePaths gitmodulesPath
+-- | Undo what bit up to v0.1.4 left behind: it did not write .gitmodules to the
+-- working directory, so the next scan deleted it, and it left core.worktree
+-- pointing at the index copy of the child, so the child did not see its own files.
+repairSubmodules :: FilePath -> FilePath -> [String] -> IO ()
+repairSubmodules root indexRoot inWorkTree = do
+    hasGitmodules <- Dir.doesFileExist (root </> ".gitmodules")
+    -- Fails harmlessly when .gitmodules is not tracked
+    unless hasGitmodules $ void $
+        Git.runGitAt root (inWorkTree ++ ["checkout-index", "--", ".gitmodules"])
+    subPaths <- parseGitmodulesSubmodulePaths (root </> ".gitmodules")
     forM_ subPaths $ \subPath -> do
-        let indexDir = bitDir </> "index" </> subPath
-        let workDir = cwd </> subPath
-        indexExists <- Dir.doesDirectoryExist indexDir
-        when indexExists $ do
-            -- Step 1: Delete working directory copy entirely
-            workExists <- Dir.doesDirectoryExist workDir
-            when workExists $
-                Dir.removeDirectoryRecursive workDir
-                    `catch` \(_ :: IOException) -> pure ()
-            -- Step 2: Replace with contents from index (excluding .git)
-            Dir.createDirectoryIfMissing True workDir
-            syncDirExcludingGit indexDir workDir
-            -- Step 3: Copy gitlink with path rewrite
-            let indexGitlink = indexDir </> ".git"
-            gitlinkExists <- Dir.doesFileExist indexGitlink
-            when gitlinkExists $ do
-                content <- readGitlinkContent indexGitlink
-                case content of
-                    Just gitdirLine -> do
-                        let rewritten = rewriteGitlinkPath gitdirLine
-                        BS.writeFile (workDir </> ".git")
-                            (encodeUtf8 (T.pack ("gitdir: " ++ rewritten ++ "\n")))
-                    Nothing ->
-                        Dir.copyFileWithMetadata indexGitlink (workDir </> ".git")
+        let workDir = root </> subPath
+        mGitDir <- fmap collapseDots <$> resolveGitDir workDir
+        case mGitDir of
+            Just gitDir | isUnder (indexRoot </> ".git" </> "modules") gitDir ->
+                void $ Git.runGitAt root
+                    [ "config", "--file", gitDir </> "config"
+                    , "core.worktree", toPosix (relativePath gitDir workDir) ]
+            _ -> pure ()
+  where
+    isUnder dir path = splitDirectories (collapseDots dir) `isPrefixOf` splitDirectories path
+
+-- | Bring .bit/index up to date with .gitmodules and the children it lists.
+linkSubmodules :: FilePath -> FilePath -> IO ()
+linkSubmodules root indexRoot = do
+    let gitmodules = root </> ".gitmodules"
+    exists <- Dir.doesFileExist gitmodules
+    when exists $ do
+        Dir.copyFileWithMetadata gitmodules (indexRoot </> ".gitmodules")
+        parseGitmodulesSubmodulePaths gitmodules >>= traverse_ (registerSubrepo root indexRoot)
 
 -- ============================================================================
 -- Shared helpers
@@ -200,22 +194,6 @@ readGitlinkContent path = do
     stripPrefixStr [] ys = Just ys
     stripPrefixStr (x:xs) (y:ys) | x == y = stripPrefixStr xs ys
     stripPrefixStr _ _ = Nothing
-
--- | Rewrite a gitlink gitdir path for use in the working directory.
--- Inside .bit/index/, the path resolves correctly (e.g., "../../.git/modules/a/sub").
--- In the working directory, we need to insert ".bit/index/" so the path routes
--- through .bit/index/ to reach the git modules directory.
---
--- Rule: find ".git/modules/" in the path and replace with ".bit/index/.git/modules/"
-rewriteGitlinkPath :: String -> String
-rewriteGitlinkPath path
-    | ".git/modules/" `isInfixOf` path = insertBitIndex path
-    | otherwise = path
-  where
-    insertBitIndex [] = []
-    insertBitIndex s@(c:cs)
-        | ".git/modules/" `isPrefixOf` s = ".bit/index/.git/modules/" ++ drop (length (".git/modules/" :: String)) s
-        | otherwise = c : insertBitIndex cs
 
 -- | Parse .gitmodules file and extract submodule paths.
 -- Handles git's INI format where path lines are tab-indented:
@@ -242,17 +220,3 @@ parseGitmodulesSubmodulePaths gitmodulesPath = do
   where
     trim = dropWhile isWhitespace . reverse . dropWhile isWhitespace . reverse
     isWhitespace c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
-
--- | Recursively copy directory contents, excluding .git entries.
-syncDirExcludingGit :: FilePath -> FilePath -> IO ()
-syncDirExcludingGit src dst = do
-    Dir.createDirectoryIfMissing True dst
-    entries <- Dir.listDirectory src
-    forM_ entries $ \name -> do
-        when (name /= ".git") $ do
-            let srcPath = src </> name
-            let dstPath = dst </> name
-            isDir <- Dir.doesDirectoryExist srcPath
-            if isDir
-                then syncDirExcludingGit srcPath dstPath
-                else Dir.copyFileWithMetadata srcPath dstPath

@@ -3,7 +3,7 @@
 bit supports two kinds of submodules: **git subrepos** (directories with a `.git/` directory) and **bit subrepos** (directories with a `.bit/` directory). Submodule operations are organized into two flows based on direction:
 
 - **WorkingDir → Index** (`bit add <path>`): The user has a local subrepo. Put a gitlink to the child's git directory in the parent's `.bit/index/` and let git create the `160000` entry. The child itself is not touched.
-- **Index → WorkingDir** (`bit submodule` commands): A git operation has populated `.bit/index/`. Replace the working directory with the index copy, rewriting the gitlink.
+- **`bit submodule` commands**: Run `git submodule` on the parent's index repo with the user's directory as the work tree. Git puts the children where the user works on them.
 
 ### Background: How Git Stores Submodules
 
@@ -43,31 +43,29 @@ bit up to v0.1.3 did move the directory, to `.bit/index/a/sub/.git/` or `.bit/in
 
 Note: for bit subrepos, the path of the `160000` entry is `a/sub/.bit/index`, not `a/sub/`. The child's working directory files (`a/sub/*.mp4` etc.), CAS (`a/sub/.bit/cas/`), and config (`a/sub/.bit/config`) are untouched — they remain in the working directory. Only the child's git metadata is tracked by the parent.
 
-#### Flow 2: Index → Working Directory (`bit submodule` commands)
+#### Flow 2: `bit submodule` commands
 
-The index has been populated by a git operation (clone, update, foreach) and the working directory needs to catch up. This is handled by `syncSubmoduleToWorkingDirectory`.
+Every subcommand runs as:
 
-**`bit submodule add <url> <path>`:**
+```
+git --git-dir=.bit/index/.git --work-tree=<repo root> submodule <args>
+```
 
-1. **Git submodule add**: `git -C .bit/index submodule add <url> <path>` — git clones into `.bit/index/<path>/`, sets up `.bit/index/.git/modules/<path>/`, creates the gitlink file
-2. **Replace**: `syncSubmoduleToWorkingDirectory`
+Git clones into the user's `<path>/`, keeps the child's git directory in `.bit/index/.git/modules/<path>/`, writes the child's gitlink and sets its `core.worktree` to the user's `<path>/`. So the child is an ordinary git submodule: `git status` and `git commit` inside it see the user's files, `foreach` runs there, and `deinit` refuses to discard local changes unless forced. bit copies and deletes no child files itself. Paths are relative to the directory the command is run in.
 
-**`bit submodule update [--init]`:**
+Afterwards bit updates the index:
 
-1. **Git submodule update**: `git -C .bit/index submodule update ...` — git populates `.bit/index/<path>/`
-2. **Replace**: `syncSubmoduleToWorkingDirectory`
+1. Copy `.gitmodules` to `.bit/index/`
+2. For each child listed in it, write the gitlink `.bit/index/<path>/.git`, as in Flow 1
 
-**`bit submodule deinit <path>`:**
+Before running git, bit repairs what bit up to v0.1.4 left behind. Those versions cloned into `.bit/index/<path>/` and copied the files out:
 
-1. **Git submodule deinit**: `git -C .bit/index submodule deinit ...` — git empties `.bit/index/<path>/`
-2. **Replace**: `syncSubmoduleToWorkingDirectory` (working dir becomes empty)
+- `.gitmodules` was never written to the working directory, so the next scan deleted it. It is restored if git still tracks it.
+- The child's `core.worktree` pointed at the index copy, so the child reported the user's files as deleted. It is pointed at the user's directory. No files are changed.
 
-**`bit submodule foreach <cmd>`:**
+Any subcommand does this, including `bit submodule status`.
 
-1. **Git submodule foreach**: `git -C .bit/index submodule foreach ...` — command runs in each submodule inside `.bit/index/`
-2. **Replace**: `syncSubmoduleToWorkingDirectory`
-
-After any Flow 2 operation, the submodule's source files live in the working directory where editors and tools expect them, and the gitlink stays in `.bit/index/<path>/.git` so the parent git sees the `160000` entry.
+In junction mode git runs in `.bit/index/` directly and none of this applies.
 
 ### Scanner Behavior
 
@@ -76,49 +74,12 @@ The scanner **entirely ignores** git and bit subrepos. When the scanner encounte
 This means:
 
 - Flow 1 (`bit add` of a local subrepo) is not a scanner operation. It is handled by the `bit add` command directly: write the gitlink, run `git add`.
-- Flow 2 (`bit submodule` commands) is handled by `syncSubmoduleToWorkingDirectory`. The scanner is not involved.
+- Flow 2 (`bit submodule` commands) is handled by git. The scanner is not involved, except that it treats `.gitmodules` as an ordinary file.
 - For ongoing work, the user operates inside the subrepo independently (using `bit` or `git` commands within the child). The parent only sees the `160000` commit pointer, updated when the user runs `bit add <path>` or `bit add <path>/.bit/index` from the parent.
 
 ### Verify, Push and Pull
 
 A `160000` entry is a pointer to a commit in another repo, not a file. Verify, repair, push and pull skip these entries when listing files (`Git.parseLsTreeFiles`, `--ignore-submodules=all`). The entry itself travels with the parent's metadata.
-
-### Gitlink Path Rewriting
-
-This applies to Flow 2.
-
-
-When a gitlink file is copied from `.bit/index/` to the working directory, its `gitdir:` path must be rewritten. Inside `.bit/index/`, the path resolves correctly (e.g., `gitdir: ../../.git/modules/a/sub`). In the working directory, the same relative path would resolve incorrectly because `.bit/index/` is one level deeper.
-
-The rewrite rule: replace the relative `../.git/modules/` prefix with the equivalent path that routes through `.bit/index/`. For example:
-
-```
-In .bit/index/:     gitdir: ../../.git/modules/a/sub
-In working dir:     gitdir: ../../.bit/index/.git/modules/a/sub
-```
-
-This is a text substitution on the single-line gitlink file: insert `.bit/index/` into the path so it resolves from the working directory through to the parent's git modules directory inside `.bit/index/`.
-
-### `bit submodule` Command
-
-`bit submodule` is a known bit command (not passthrough). Subcommands that modify the working tree (see Flow 2 above) delegate to `git -C .bit/index submodule ...` and then call `syncSubmoduleToWorkingDirectory`. Read-only subcommands (`status`, `sync`, etc.) delegate to `git -C .bit/index submodule ...` directly with no follow-up.
-
-#### `syncSubmoduleToWorkingDirectory`
-
-For each submodule path registered in `.bit/index/.gitmodules`:
-
-1. **Delete** `<submodule-path>/` in the working directory entirely
-2. **Replace** it with the contents of `.bit/index/<submodule-path>/`
-3. Copy the gitlink file with the path rewrite applied
-
-This is a destructive replacement, not a sync or merge. The index copy is the source of truth; the working directory copy is overwritten completely.
-
-This single function handles all Flow 2 operations uniformly:
-
-- After `submodule add`: index is populated → working directory is populated
-- After `submodule update --init`: index is populated → working directory is populated
-- After `submodule deinit`: index is empty → working directory becomes empty
-- After `submodule foreach <cmd>`: index reflects command's changes → working directory matches
 
 ### Day-to-Day Workflow
 
@@ -153,8 +114,7 @@ bit commit -m "bump submodule"
 bit clone <url> project
 cd project/
 bit submodule update --init
-# git populates .bit/index/<path>/, syncSubmoduleToWorkingDirectory
-# copies files to working directory
+# git clones each child into <path>/
 # For bit subrepos: user runs bit init or bit clone inside <path>/ to
 # set up the child's .bit/ structure, CAS, and remotes
 ```
@@ -176,8 +136,5 @@ bit submodule update --init
 | -------------------------------- | ------------------ | ------------------------------------------------------------------------------- |
 | `bit add <path>` (git subrepo)   | WorkingDir → Index | Link index → child's `.git/`, `git add`                                         |
 | `bit add <path>` (bit subrepo)   | WorkingDir → Index | Link index → child's `.bit/index/.git/`, `git add`                              |
-| `bit submodule add <url> <path>` | Index → WorkingDir | `git -C .bit/index submodule add` → `syncSubmoduleToWorkingDirectory`           |
-| `bit submodule update --init`    | Index → WorkingDir | `git -C .bit/index submodule update --init` → `syncSubmoduleToWorkingDirectory` |
-| `bit submodule deinit <path>`    | Index → WorkingDir | `git -C .bit/index submodule deinit` → `syncSubmoduleToWorkingDirectory`        |
-| `bit submodule foreach <cmd>`    | Index → WorkingDir | `git -C .bit/index submodule foreach` → `syncSubmoduleToWorkingDirectory`       |
+| `bit submodule <args>`           | `bit submodule`    | `git submodule` with the repo root as work tree, then link the index            |
 | Scanner                          | —                  | Ignores subrepo directories entirely (opaque boundary)                          |

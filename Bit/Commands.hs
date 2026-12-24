@@ -843,8 +843,8 @@ runCommand args = do
                 ["push", name]                  -> runBaseWithRemote name (Bit.push metaOnly)
                 _ -> Git.runGitRaw cmd >>= exitWith
 
-        -- submodule (delegates to git -C .bit/index submodule, syncs working dir)
-        ("submodule":rest)              -> Submodule.submodule cwd bitDir rest >>= exitWith
+        -- submodule (git submodule, with the user's directory as work tree)
+        ("submodule":rest)              -> Submodule.submodule cwd bitDir prefix rest >>= exitWith
 
         -- fetch (falls back to "origin" like git fetch)
         ["fetch"]                       -> runScanned Bit.fetch

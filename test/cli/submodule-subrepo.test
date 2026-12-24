@@ -4,8 +4,8 @@
 # Tests:
 # - Case 1: git subrepo (dir with .git/ dir) via bit add — .git/ stays in the
 #   child, the index gets a gitlink to it, git creates 160000 entry
-# - Case 3: bit submodule add — delegates to git, syncs files back with
-#   gitlink path rewriting
+# - Case 3: bit submodule add — git clones into the working directory and keeps
+#   the child's git directory in .bit/index/.git/modules
 # - bit submodule status — read-only command routing
 # =============================================================================
 
@@ -92,7 +92,7 @@ cd test/cli/output/work_subrepo && bit commit -m "Add subrepo"
 >>>= 0
 
 # ======================================================================
-# SECTION 2: Case 3 - bit submodule add (creates gitlink with rewriting)
+# SECTION 2: Case 3 - bit submodule add (clones into the working directory)
 # ======================================================================
 
 # ---- Create a bare git repo to use as submodule source ----

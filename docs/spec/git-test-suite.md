@@ -15,7 +15,7 @@ In junction mode, several subsystems adapt:
 - The scanner skips `.bit` opaque boundary checks
 - Subrepo detection uses `pathIsSymbolicLink` to distinguish `.git` junctions from real directories
 - `ls-files -o` runs without `-C .bit/index` so pathspecs resolve from the actual CWD
-- `syncSubmoduleToWorkingDirectory` is skipped since git operates on `.bit/index/` directly via the junction
+- `bit submodule` runs plain `git submodule` since git operates on `.bit/index/` directly via the junction
 
 ---
 

@@ -42,7 +42,7 @@ When active, several bit subsystems adapt their behavior:
   `pathIsSymbolicLink` to distinguish junctions from real `.git` directories.
 - **ls-files**: When `-o`/`--others` is used, runs without `-C .bit/index` so pathspecs
   and `-X` file paths resolve from the actual working directory.
-- **Submodule sync**: Skips `syncSubmoduleToWorkingDirectory` since git operates on
+- **Submodule sync**: `bit submodule` runs plain `git submodule` since git operates on
   `.bit/index/` directly via the junction.
 
 ## Prerequisites
