@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE LambdaCase #-}
 
 -- | Concurrency utilities for bounded parallel execution.
 --
@@ -19,14 +19,13 @@ module Bit.IO.Concurrency
   , runConcurrently
   , runConcurrentlyBounded
   
-    -- * Re-exports from Scan.hs for compatibility
   , mapConcurrentlyBounded
   ) where
 
 import Control.Concurrent (getNumCapabilities)
-import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
-import Control.Concurrent.Async (mapConcurrently)
-import Control.Exception (bracket_)
+import Control.Concurrent.Async (replicateConcurrently)
+import qualified Data.IntMap.Strict as IntMap
+import Data.IORef (atomicModifyIORef', newIORef)
 
 -- | Concurrency mode for running operations.
 data Concurrency
@@ -76,13 +75,21 @@ runConcurrentlyBounded = mapConcurrentlyBounded
 
 -- | Bounded parallel map: runs up to @bound@ actions concurrently.
 --
--- Uses a 'QSem' (quantity semaphore) to limit the number of concurrent
--- operations. Each action acquires the semaphore before running and
--- releases it after completion (even on exception).
+-- Starts @bound@ workers that take items from a shared queue, and returns the
+-- results in input order. An exception in any action stops the others.
 --
--- This is the same implementation used in Bit.Scan.Local and is re-exported
--- here for consistency.
+-- One thread per item would be simpler, but each keeps a stack of some 30 KB
+-- until the whole map is done: 10,000 files took 300 MB.
 mapConcurrentlyBounded :: Int -> (a -> IO b) -> [a] -> IO [b]
 mapConcurrentlyBounded bound f xs = do
-    sem <- newQSem bound
-    mapConcurrently (\x -> bracket_ (waitQSem sem) (signalQSem sem) (f x)) xs
+    queue <- newIORef (zip [0 :: Int ..] xs)
+    let next = atomicModifyIORef' queue $ \case
+            []          -> ([], Nothing)
+            item : rest -> (rest, Just item)
+        worker done = next >>= \case
+            Nothing     -> pure done
+            Just (i, x) -> do
+                y <- f x
+                worker ((i, y) : done)
+    results <- replicateConcurrently (max 1 bound) (worker [])
+    pure (IntMap.elems (IntMap.fromList (concat results)))

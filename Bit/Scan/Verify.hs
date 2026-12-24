@@ -49,6 +49,7 @@ import System.IO (hPutStrLn, hPutStr, hClose, hSetEncoding, utf8, stderr)
 import System.Process (readProcessWithExitCode)
 import System.Directory (getTemporaryDirectory)
 import System.IO (openTempFile)
+import Control.Exception (evaluate)
 import Control.Monad (when, unless, void, forM_)
 import Data.Foldable (traverse_)
 import qualified Data.Map as Map
@@ -76,7 +77,7 @@ data VerifyResult = VerifyResult
 -- Text files are known to exist but their hashes may not be reliably comparable
 -- across sources (git normalizes line endings in blobs).
 data MetadataEntry
-  = BinaryEntry Path (Hash 'MD5) Integer   -- ^ Hash-verifiable: path, hash, size
+  = BinaryEntry Path !(Hash 'MD5) !Integer   -- ^ Hash-verifiable: path, hash, size
   | TextEntry Path                          -- ^ Exists but not hash-comparable
   deriving (Show, Eq)
 
@@ -157,11 +158,11 @@ loadMetadata (FromCommit commitHash) _concurrency = do
   -- ls-tree at ROOT level (no prefix!) to enumerate all files
   indexDir <- Git.getIndexPath
   (code, out, _) <- Git.spawnGit
-    [ "-C", indexDir, "-c", "core.quotePath=false", "ls-tree", "-r", commitHash ]
+    [ "-C", indexDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", commitHash ]
   case code of
     ExitSuccess -> do
-      let paths = filter isUserFile (Git.parseLsTreeFiles out)
-      mapM (readEntryFromCommit commitHash) paths
+      let files = filter (isUserFile . fst) (Git.parseLsTreeSizes out)
+      mapM (readEntryFromCommit indexDir commitHash) files
     _ -> pure []
 
 -- | Read a single metadata entry from a filesystem path.
@@ -169,16 +170,25 @@ readEntryFromFilesystem :: FilePath -> FilePath -> IO MetadataEntry
 readEntryFromFilesystem indexDir relPath =
   classifyMetadataFile (Path relPath) (indexDir </> relPath)
 
--- | Read a single metadata entry from a git commit tree.
-readEntryFromCommit :: String -> FilePath -> IO MetadataEntry
-readEntryFromCommit commitHash relPath = do
-  -- NOTE: path is at root level in the commit tree, NOT under index/
-  indexDir <- Git.getIndexPath
-  (code, content, _) <- Git.spawnGit
-    [ "-C", indexDir, "show", commitHash ++ ":" ++ relPath ]
-  pure $ case code of
-    ExitSuccess -> classifyMetadata (Path relPath) content
-    _           -> TextEntry (Path relPath)
+-- | Read a single metadata entry (path and size) from a git commit tree.
+--
+-- The result is evaluated here: a lazy one would hold on to the file's content,
+-- and callers load every file in the commit.
+readEntryFromCommit :: FilePath -> String -> (FilePath, Integer) -> IO MetadataEntry
+readEntryFromCommit indexDir commitHash (relPath, size)
+  | size > maxMetadataSize = pure (TextEntry (Path relPath))
+  | otherwise = do
+      -- NOTE: path is at root level in the commit tree, NOT under index/
+      (code, content, _) <- Git.spawnGit
+        [ "-C", indexDir, "show", commitHash ++ ":" ++ relPath ]
+      evaluate $ case code of
+        ExitSuccess -> classifyMetadata (Path relPath) content
+        _           -> TextEntry (Path relPath)
+
+-- | Upper bound in bytes for the hash and size bit stores in place of a binary
+-- file (around 60 to 100). Anything larger is a text file, no need to read it.
+maxMetadataSize :: Integer
+maxMetadataSize = 4096
 
 -- | Classify metadata content string as binary or text entry.
 classifyMetadata :: Path -> String -> MetadataEntry
@@ -203,12 +213,14 @@ loadBinaryMetadata indexDir concurrency =
 -- | Load binary metadata from the committed (HEAD) state of a .bit/index repo.
 -- This returns what the metadata *should* be, immune to scan updates.
 loadCommittedBinaryMetadata :: FilePath -> IO [BinaryFileMeta]
-loadCommittedBinaryMetadata indexDir = do
+loadCommittedBinaryMetadata = fmap binaryEntries . loadCommittedEntries
+
+-- | Load all metadata entries from the HEAD of a .bit/index repo.
+loadCommittedEntries :: FilePath -> IO [MetadataEntry]
+loadCommittedEntries indexDir = do
   (code, out, _) <- Git.runGitAt indexDir ["rev-parse", "HEAD"]
   case code of
-    ExitSuccess -> do
-      let headHash = filter (not . isSpace) out
-      binaryEntries <$> loadMetadata (FromCommit headHash) Sequential
+    ExitSuccess -> loadMetadata (FromCommit (filter (not . isSpace) out)) Sequential
     _ -> pure []
 
 -- | Extract text-only entry paths.
@@ -217,13 +229,7 @@ textEntryPaths entries = [p | TextEntry p <- entries]
 
 -- | Load committed text file paths from the HEAD of a .bit/index repo.
 loadCommittedTextPaths :: FilePath -> IO (Set.Set Path)
-loadCommittedTextPaths indexDir = do
-  (code, out, _) <- Git.runGitAt indexDir ["rev-parse", "HEAD"]
-  case code of
-    ExitSuccess -> do
-      let headHash = filter (not . isSpace) out
-      Set.fromList . textEntryPaths <$> loadMetadata (FromCommit headHash) Sequential
-    _ -> pure Set.empty
+loadCommittedTextPaths = fmap (Set.fromList . textEntryPaths) . loadCommittedEntries
 
 -- | Resolve the index directory for a given root path.
 -- Follows bitlinks (when .bit is a file containing "bitdir: <path>").
@@ -264,13 +270,15 @@ findIssuesFromScan root entries = do
         | otherwise               = []
 
   -- 5. Also check for missing files: committed paths not in working tree
-  (lsCode, lsOut, _) <- Git.runGitAt indexDir ["ls-tree", "-r", "HEAD"]
-  let committedPaths
-        | lsCode == ExitSuccess = filter isUserFile (Git.parseLsTreeFiles lsOut)
+  (lsCode, lsOut, _) <- Git.runGitAt indexDir ["ls-tree", "-r", "-l", "HEAD"]
+  let committedFiles
+        | lsCode == ExitSuccess = filter (isUserFile . fst) (Git.parseLsTreeSizes lsOut)
         | otherwise             = []
+      committedPaths = map fst committedFiles
+      committedSizes = Map.fromList committedFiles
 
   -- 6. Build issues from changed files (hash mismatches)
-  mismatchIssues <- concat <$> mapM (checkChanged indexDir) changedPaths
+  mismatchIssues <- concat <$> mapM (checkChanged indexDir committedSizes) changedPaths
 
   -- 7. Build issues from missing files (committed but not in working tree)
   missingFiltered <- fmap concat $ mapM (\p -> do
@@ -284,13 +292,12 @@ findIssuesFromScan root entries = do
 
   pure (VerifyResult totalChecked allIssues)
   where
-    checkChanged indexDir relPath = do
-      (showCode, committedContent, _) <- Git.runGitAt indexDir ["show", "HEAD:" ++ relPath]
+    checkChanged indexDir committedSizes relPath = do
       let fsPath = indexDir </> relPath
       fsExists <- doesFileExist fsPath
-      case (showCode, fsExists) of
-        (ExitSuccess, True) -> do
-          let committed = classifyMetadata (Path relPath) committedContent
+      case (Map.lookup relPath committedSizes, fsExists) of
+        (Just size, True) -> do
+          committed <- readEntryFromCommit indexDir "HEAD" (relPath, size)
           actual <- classifyMetadataFile (Path relPath) fsPath
           case (committed, actual) of
             (BinaryEntry _ eh es, BinaryEntry _ ah as') ->
@@ -384,10 +391,10 @@ verifyWithAbort root mCounter hashMode concurrency mCallback = do
       then pure ([], [])
       else do
           indexDir' <- resolveIndexDir root
-          committedMeta <- loadCommittedBinaryMetadata indexDir'
-          committedText <- loadCommittedTextPaths indexDir'
+          committed <- loadCommittedEntries indexDir'
           textConfig <- ConfigFile.readTextConfig
-          let hashMap = Map.fromList [(unPath (bfmPath m), bfmHash m) | m <- committedMeta]
+          let committedText = Set.fromList (textEntryPaths committed)
+              hashMap = Map.fromList [(unPath (bfmPath m), bfmHash m) | m <- binaryEntries committed]
               sizeEntries =
                 [ FileEntry (Path rel) (File h actualSize BinaryContent)
                 | (rel, actualSize) <- skipped

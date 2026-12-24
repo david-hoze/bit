@@ -56,15 +56,13 @@ import qualified Data.Set as Set
 import qualified Crypto.Hash.MD5 as MD5
 import Data.ByteString.Base16 (encode)
 import qualified Data.Text as T
-import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent (getNumCapabilities, forkIO, threadDelay, killThread)
-import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
-import Control.Exception (bracket_, finally)
+import Control.Exception (finally)
 import Bit.Progress.Report (reportProgress, clearProgress, enableProgressMode, disableProgressMode)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
-import Bit.IO.Concurrency (Concurrency(..), ioConcurrency)
+import Bit.IO.Concurrency (Concurrency(..), ioConcurrency, mapConcurrentlyBounded)
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import qualified Bit.Git.Run as Git
@@ -394,12 +392,6 @@ loadForceBinarySet root bitRoot filePaths = do
         if exists then Git.checkForceBinary gitDir sharedFile filePaths
                   else pure Set.empty
     pure (Set.union localSet sharedSet)
-
--- | Bounded parallel map: runs up to @bound@ actions concurrently.
-mapConcurrentlyBounded :: Int -> (a -> IO b) -> [a] -> IO [b]
-mapConcurrentlyBounded bound f xs = do
-    sem <- newQSem bound
-    mapConcurrently (\x -> bracket_ (waitQSem sem) (signalQSem sem) (f x)) xs
 
 -- | Progress reporter thread that periodically displays scan progress
 progressLoop :: IORef Int -> Int -> IO ()

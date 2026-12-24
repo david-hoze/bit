@@ -1,0 +1,61 @@
+# =============================================================================
+# Verify Memory - memory must not grow with the number or size of the files
+#
+# verify runs with its heap capped (+RTS -M64m), so it aborts with "Heap
+# exhausted" if it goes back to:
+# - keeping the text of every committed file (7 MB of text took over 150 MB)
+# - starting one thread per file (3000 files took some 90 MB)
+#
+# large-file-memory.test covers single big files.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_vmem_text test/cli/output/work_vmem_many 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ======================================================================
+# SECTION 1: MANY MB OF TEXT, COMPARED BY SIZE
+# ======================================================================
+
+mkdir -p test/cli/output/work_vmem_text && cd test/cli/output/work_vmem_text && bit init && seq 1 1000000 | split -l 10000 - t && echo hi > z.bin && bit add . && bit commit -m text
+<<<
+>>> /101 files changed/
+>>>= 0
+
+cd test/cli/output/work_vmem_text && bit verify --size-only +RTS -M64m -RTS
+<<<
+>>> /\[OK\] All 101 files match metadata/
+>>>= 0
+
+# ---- A changed text file is still found ----
+cd test/cli/output/work_vmem_text && echo changed >> taa && bit verify --size-only --no-repair +RTS -M64m -RTS
+<<<
+>>>2 /Text file modified: taa/
+>>>= 1
+
+# ======================================================================
+# SECTION 2: MANY SMALL FILES
+# ======================================================================
+
+mkdir -p test/cli/output/work_vmem_many && cd test/cli/output/work_vmem_many && bit init && seq 1 3000 | split -l 1 -a 3 - f && bit add . && bit commit -m many
+<<<
+>>> /3000 files changed/
+>>>= 0
+
+cd test/cli/output/work_vmem_many && bit verify --full +RTS -M64m -RTS
+<<<
+>>> /\[OK\] All 3000 files match metadata/
+>>>= 0
+
+# ======================================================================
+# CLEANUP
+# ======================================================================
+
+rm -rf test/cli/output/work_vmem_text test/cli/output/work_vmem_many 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
