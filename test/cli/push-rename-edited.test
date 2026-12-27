@@ -1,0 +1,48 @@
+# =============================================================================
+# Push Rename Edited - a file renamed and edited in one commit
+#
+# git calls this a rename when the contents are similar enough. The remote file
+# was then only moved, and kept its old contents.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_renedit 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ---- SETUP: a text file and a binary file, pushed ----
+mkdir -p test/cli/output/work_renedit/repo test/cli/output/work_renedit/remote && cd test/cli/output/work_renedit/repo && bit init && seq 1 50 > old.txt && seq 1 9 > same.txt && printf 'one\000' > old.bin && bit add . && bit commit -m first && bit remote add origin ../remote && bit push -u origin
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- Rename and edit both, rename a third without editing it ----
+cd test/cli/output/work_renedit/repo && mv old.txt new.txt && echo EDITED >> new.txt && mv old.bin new.bin && printf 'two\000' > new.bin && mv same.txt moved.txt && bit add -A && bit commit -m second && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- The remote has the new names with the new contents ----
+cd test/cli/output/work_renedit && ls remote && tail -n 1 remote/new.txt && diff -r -x .bit repo remote && echo same
+<<<
+>>>
+moved.txt
+new.bin
+new.txt
+EDITED
+same
+>>>= 0
+
+cd test/cli/output/work_renedit/remote && bit status
+<<<
+>>> /nothing to commit, working tree clean/
+>>>= 0
+
+# ---- CLEANUP ----
+rm -rf test/cli/output/work_renedit 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

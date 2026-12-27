@@ -91,7 +91,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (evaluate, catch, IOException)
 import System.Environment (lookupEnv)
 import qualified Data.Set as Set
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | The ONLY place in the entire codebase that spawns git.
@@ -109,9 +109,7 @@ indexPathRef = unsafePerformIO $ newIORef bitIndexPath
 {-# NOINLINE indexPathRef #-}
 
 -- | Set the index path for all subsequent git commands in this process.
--- Also proactively adds the path to git's safe.directory to prevent
--- "dubious ownership" errors on USB drives, network shares, etc.
--- This is idempotent — git ignores duplicate safe.directory entries.
+-- Also makes sure git's safe.directory allows the path ('ensureSafeDirectory').
 setIndexPath :: FilePath -> IO ()
 setIndexPath path = do
     writeIORef indexPathRef path
@@ -462,13 +460,39 @@ runGitWithOutput args = withOwnershipFix $ do
   let fullArgs = flags ++ ["-c", "color.ui=never"] ++ args
   spawnGit fullArgs
 
--- | Proactively add a path to git's safe.directory config.
--- Git requires forward slashes on Windows; we normalize the path.
--- Silently succeeds if the path is already listed (git deduplicates).
+-- | Make sure git's global safe.directory allows a path, to prevent "dubious
+-- ownership" errors on USB drives, network shares, etc.
+-- Each path is looked at once per process. Failures are ignored: the entry is
+-- only needed if git refuses the path, and 'withOwnershipFix' handles that.
 ensureSafeDirectory :: FilePath -> IO ()
 ensureSafeDirectory path = do
     let safePath = map (\c -> if c == '\\' then '/' else c) path
-    void $ spawnGit ["config", "--global", "--add", "safe.directory", safePath]
+    isNew <- atomicModifyIORef' checkedSafeDirsRef $ \checked ->
+        (Set.insert safePath checked, Set.notMember safePath checked)
+    when isNew $ void $ addSafeDirectory safePath
+
+-- | Paths 'ensureSafeDirectory' has already looked at in this process.
+checkedSafeDirsRef :: IORef (Set.Set FilePath)
+checkedSafeDirsRef = unsafePerformIO $ newIORef Set.empty
+{-# NOINLINE checkedSafeDirsRef #-}
+
+-- | Add a path to the global safe.directory list unless it is allowed already.
+-- @git config --add@ itself always appends, also when the line is there.
+addSafeDirectory :: FilePath -> IO ExitCode
+addSafeDirectory safePath = do
+    -- Exit code 1 means there are no entries
+    (_, out, _) <- spawnGit ["config", "--global", "--includes", "--get-all", "safe.directory"]
+    if isSafeDirectory safePath (lines out)
+        then pure ExitSuccess
+        else do
+            (code, _, _) <- spawnGit ["config", "--global", "--add", "safe.directory", safePath]
+            pure code
+
+-- | Whether a safe.directory list allows a path. As in git, @*@ allows every
+-- path and an empty entry cancels the ones before it.
+isSafeDirectory :: FilePath -> [String] -> Bool
+isSafeDirectory safePath entries = any (`elem` ["*", safePath]) active
+  where active = takeWhile (not . null) (reverse entries)
 
 -- | Detect "dubious ownership" in git stderr and try to fix it by adding
 -- the path to safe.directory. Returns True if fixed (caller should retry).
@@ -485,7 +509,7 @@ fixDubiousOwnership err
                 case path of
                     Just p -> do
                         hPutStrLn stderr $ "Fixing ownership for: " ++ p
-                        (code, _, _) <- spawnGit ["config", "--global", "--add", "safe.directory", p]
+                        code <- addSafeDirectory p
                         pure (code == ExitSuccess)
                     Nothing -> do
                         hPutStrLn stderr "error: Could not parse safe.directory path from git error."
@@ -690,9 +714,11 @@ parseNameStatusOutput = mapMaybe (parseFields . splitTabs) . lines
         (field, [])       -> [field]
 
 -- | Get the list of file changes between two commits, without subrepos.
+-- Only an unchanged file counts as renamed: callers move the file and leave its
+-- content alone. One that was also edited is a deletion and an addition.
 getDiffNameStatus :: String -> String -> IO [NameStatusChange]
 getDiffNameStatus oldHead newHead = do
-    (code, out, _) <- runGitWithOutput ["diff", "-M", "--name-status", "--ignore-submodules=all", oldHead, newHead]
+    (code, out, _) <- runGitWithOutput ["diff", "-M100%", "--name-status", "--ignore-submodules=all", oldHead, newHead]
     pure $ case code of
         ExitSuccess -> parseNameStatusOutput out
         _ -> []

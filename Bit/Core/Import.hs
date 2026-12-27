@@ -13,7 +13,7 @@ import qualified Bit.Git.Run as Git
 import qualified Bit.Device.Identity as Device
 import System.Exit (ExitCode(..))
 import System.IO (hPutStrLn, stderr)
-import Bit.Utils (atomicWriteFileStr, toPosix)
+import Bit.Utils (atomicWriteFileStr)
 import Bit.Core.Init (createGitJunction)
 
 -- | Convert an existing git repo into a bit repo.
@@ -66,7 +66,7 @@ doImport targetDir = do
 
     -- Post-move git config (same as bit init)
     absIndex <- Dir.makeAbsolute indexDir
-    void $ Git.spawnGit ["config", "--global", "--add", "safe.directory", toPosix absIndex]
+    Git.ensureSafeDirectory absIndex
     void $ Git.runGitAt indexDir ["config", "core.quotePath", "false"]
     void $ Git.runGitAt indexDir ["config", "merge.bit-metadata.name", "bit metadata"]
     void $ Git.runGitAt indexDir ["config", "merge.bit-metadata.driver", "false"]

@@ -10,6 +10,15 @@
 
 cd "$(dirname "$0")" || exit 1
 
+# bit adds safe.directory lines to the global git config. Give the tests a file
+# of their own that includes the user's, so that one is read but not written.
+TEST_GIT_CONFIG=$(mktemp)
+trap 'rm -f "$TEST_GIT_CONFIG"' EXIT
+for f in "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"; do
+    git config --file "$TEST_GIT_CONFIG" --add include.path "$f"
+done
+export GIT_CONFIG_GLOBAL="$TEST_GIT_CONFIG"
+
 passed=0
 failed=0
 total=0

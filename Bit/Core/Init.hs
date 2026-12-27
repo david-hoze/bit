@@ -195,8 +195,7 @@ initializeRepoAt targetDir opts = do
                 -- Fix for Windows external/USB drives: add to safe.directory
                 -- git 2.35.2+ rejects directories with different ownership
                 absIndex <- Dir.makeAbsolute targetBitIndexPath
-                let safePath = toPosix absIndex
-                void $ Git.spawnGit ["config", "--global", "--add", "safe.directory", safePath]
+                Git.ensureSafeDirectory absIndex
 
                 -- Default branch: only if no explicit --initial-branch/-b
                 -- Skip in junction mode — let git use its own configured default

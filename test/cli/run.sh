@@ -29,6 +29,14 @@ GDRIVE_LOCK="/tmp/bit-test-gdrive.lock"
 RESULTS_DIR=$(mktemp -d)
 trap 'rm -rf "$RESULTS_DIR"; rmdir "$GDRIVE_LOCK" 2>/dev/null || true' EXIT
 
+# bit adds safe.directory lines to the global git config. Give the tests a file
+# of their own that includes the user's, so that one is read but not written.
+TEST_GIT_CONFIG="$RESULTS_DIR/gitconfig"
+for f in "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"; do
+    git config --file "$TEST_GIT_CONFIG" --add include.path "$f"
+done
+export GIT_CONFIG_GLOBAL="$TEST_GIT_CONFIG"
+
 # Run global cleanup first
 echo "Running global cleanup..."
 shelltest $SHELLTEST_OPTS "$SCRIPT_DIR/000-cleanup.test" >/dev/null 2>&1 || {
