@@ -1,0 +1,344 @@
+# =============================================================================
+# SSH Remote - a bit repository on another computer, with its files in place
+#
+# The "other computer" is this one, reached through an SSH server of our own
+# (see ssh-server.sh). run.sh skips this file if there is no sshd.
+#
+# repo is the repository here, "other's repo" the one there. Its name has a
+# space and a quote, which go through a remote shell and rclone's addresses.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_ssh 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ---- SETUP ----
+mkdir -p test/cli/output/work_ssh/repo && bash test/cli/ssh-server.sh start test/cli/output/work_ssh && . test/cli/output/work_ssh/env && ssh bit-test-host echo connected
+<<<
+>>>
+connected
+>>>= 0
+
+cd test/cli/output/work_ssh/repo && bit init && seq 1 50 > text.txt && printf 'bin\000one' > data.bin && mkdir sub && echo keep > sub/keep.txt && echo old > "sub/old name.txt" && echo x > שלום.txt && printf 'gone\000' > gone.bin && bit add . && bit commit -m first
+<<<
+>>> /6 files changed/
+>>>= 0
+
+# =============================================================================
+# Addresses (no network)
+# =============================================================================
+
+cd test/cli/output/work_ssh/repo && bit remote add a ssh://me@somewhere:2222/some/folder/ && cat .bit/remotes/a
+<<<
+>>>
+Remote 'a' added (ssh://me@somewhere:2222/some/folder).
+type: ssh
+target: ssh://me@somewhere:2222/some/folder
+layout: full
+>>>= 0
+
+cd test/cli/output/work_ssh/repo && git -C .bit/index remote get-url a && bit remote show a
+<<<
+>>> /ssh:\/\/me@somewhere:2222\/some\/folder\/\.bit\/index/
+>>>= 0
+
+cd test/cli/output/work_ssh/repo && bit remote show a | head -n 4
+<<<
+>>>
+  Remote: a
+  Type: ssh
+  Target: ssh://me@somewhere:2222/some/folder
+  Layout: full
+>>>= 0
+
+cd test/cli/output/work_ssh/repo && bit remote add b ssh://somewhere/~/folder && head -n 2 .bit/remotes/b
+<<<
+>>>
+Remote 'b' added (ssh://somewhere/~/folder).
+type: ssh
+target: ssh://somewhere/~/folder
+>>>= 0
+
+# ---- git@ and .git addresses are git remotes, and so is one with --metadata-only ----
+cd test/cli/output/work_ssh/repo && bit remote add c ssh://git@somewhere/project && bit remote add d ssh://me@somewhere/project.git && bit remote add e ssh://me@somewhere/project --metadata-only && head -qn 1 .bit/remotes/c .bit/remotes/d .bit/remotes/e
+<<<
+>>>
+Remote 'c' added (ssh://git@somewhere/project, metadata only).
+Remote 'd' added (ssh://me@somewhere/project.git, metadata only).
+Remote 'e' added (ssh://me@somewhere/project, metadata only).
+type: git
+type: git
+type: git
+>>>= 0
+
+# ---- An address must not turn into an option of ssh ----
+cd test/cli/output/work_ssh/repo && bit remote add f ssh://-oProxyCommand=x/folder
+<<<
+>>>2 /not a usable address/
+>>>= 1
+
+cd test/cli/output/work_ssh/repo && bit remote add f ssh://me@somewhere/folder --bare
+<<<
+>>>2 /--bare is not valid for SSH remotes/
+>>>= 1
+
+cd test/cli/output/work_ssh/repo && rm .bit/remotes/a .bit/remotes/b .bit/remotes/c .bit/remotes/d .bit/remotes/e && ls .bit/remotes
+<<<
+>>>
+>>>= 0
+
+# =============================================================================
+# Push
+# =============================================================================
+
+# ---- First push: the folder doesn't exist yet ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit remote add other "ssh://bit-test-host${PWD%/repo}/other's repo" && bit push -u other
+<<<
+>>> /Push complete/
+>>>= 0
+
+cd test/cli/output/work_ssh && diff -r -x .bit repo "other's repo" && cd "other's repo" && bit status | tail -n 1 && bit verify --full | tail -n 1
+<<<
+>>>
+nothing to commit, working tree clean
+[OK] All 6 files match metadata.
+>>>= 0
+
+# ---- Nothing to do ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit push
+<<<
+>>> /Remote is already up to date/
+>>>= 0
+
+# ---- Change, rename, rename with a change, delete, add ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && printf 'bin\000two' > data.bin && mv "sub/old name.txt" "sub/new name.txt" && mv text.txt moved.txt && echo more >> moved.txt && rm gone.bin && mkdir -p deep/er && echo n > deep/er/new.txt && bit add -A && bit commit -m second && bit push
+<<<
+>>> /Push complete/
+>>>= 0
+
+cd test/cli/output/work_ssh && diff -r -x .bit repo "other's repo" && cd "other's repo" && bit status | tail -n 1 && bit verify --full | tail -n 1
+<<<
+>>>
+nothing to commit, working tree clean
+[OK] All 6 files match metadata.
+>>>= 0
+
+# ---- No side refs are left ----
+git -C "test/cli/output/work_ssh/other's repo/.bit/index" for-each-ref refs/bit
+<<<
+>>>
+>>>= 0
+
+# =============================================================================
+# Pull and fetch
+# =============================================================================
+
+cd "test/cli/output/work_ssh/other's repo" && printf 'bin\000three' > data.bin && echo there > there.txt && rm deep/er/new.txt && bit add -A && bit commit -m "from there"
+<<<
+>>> /3 files changed/
+>>>= 0
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit fetch && bit status
+<<<
+>>> /behind 'other\/main' by 1 commit/
+>>>= 0
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit pull && cd .. && diff -r -x .bit -x deep repo "other's repo" && echo same
+<<<
+>>> /same/
+>>>= 0
+
+# ---- A clone starts with a pull ----
+. test/cli/output/work_ssh/env && mkdir -p test/cli/output/work_ssh/third && cd test/cli/output/work_ssh/third && bit init && bit remote add other "ssh://bit-test-host${PWD%/third}/other's repo" && bit pull other && cd .. && diff -r -x .bit -x deep third "other's repo" && echo same
+<<<
+>>> /same/
+>>>= 0
+
+# ---- Histories that have split are refused, and nothing is changed there ----
+cd "test/cli/output/work_ssh/other's repo" && echo there2 > there.txt && bit add . && bit commit -m "split there" && cd ../repo && echo here > here.txt && bit add . && bit commit -m "split here"
+<<<
+>>> /split here/
+>>>= 0
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit push
+<<<
+>>>2 /diverged or is ahead/
+>>>= 1
+
+ls "test/cli/output/work_ssh/other's repo/here.txt"
+<<<
+>>>2 /No such file/
+>>>= 2
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit pull > ../pull.log && bit push > ../push.log && cat there.txt "../other's repo/here.txt"
+<<<
+>>>
+there2
+here
+>>>= 0
+
+# =============================================================================
+# Work in progress there
+# =============================================================================
+
+cd test/cli/output/work_ssh && echo "their work" > "other's repo/there.txt" && echo "own file" > "other's repo/untracked.txt" && cd repo && echo new > here.txt && bit add . && bit commit -m "change here"
+<<<
+>>> /1 file changed/
+>>>= 0
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit push
+<<<
+>>>2 /  there\.txt/
+>>>= 1
+
+cd "test/cli/output/work_ssh/other's repo" && cat there.txt here.txt
+<<<
+>>>
+their work
+here
+>>>= 0
+
+# ---- --force gives up uncommitted changes, but not files bit doesn't track ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit push --force > ../push.log && cd "../other's repo" && cat there.txt here.txt untracked.txt
+<<<
+>>>
+there2
+new
+own file
+>>>= 0
+
+# ---- An untracked file there is in the way of a new one ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && echo mine > untracked.txt && bit add . && bit commit -m "same name" && bit push
+<<<
+>>>2 /  untracked\.txt/
+>>>= 1
+
+cd "test/cli/output/work_ssh/other's repo" && cat untracked.txt && rm untracked.txt
+<<<
+>>>
+own file
+>>>= 0
+
+# ---- A push that was cut off left some files: the next one finishes it ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && echo newer > here.txt && rm there.txt && bit add -A && bit commit -m "cut off" && cp here.txt "../other's repo/here.txt" && rm "../other's repo/there.txt" && bit push && cd "../other's repo" && cat untracked.txt > ../arrived && bit status
+<<<
+>>> /nothing to commit, working tree clean/
+>>>= 0
+
+cat test/cli/output/work_ssh/arrived
+<<<
+>>>
+mine
+>>>= 0
+
+# ---- A file with changes that aren't committed here can't be sent ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && echo committed > here.txt && bit add . && bit commit -m "then edited" && echo edited > here.txt && bit push
+<<<
+>>>2 /have changes here that aren't committed/
+>>>= 1
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && echo committed > here.txt && bit push && cat "../other's repo/here.txt"
+<<<
+>>> /committed/
+>>>= 0
+
+# =============================================================================
+# Verify and repair
+# =============================================================================
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit --remote other verify --full
+<<<
+>>> /\[OK\] All [0-9]+ files match/
+>>>= 0
+
+# ---- Same size, other contents ----
+. test/cli/output/work_ssh/env && printf 'bin\000THREE' > "test/cli/output/work_ssh/other's repo/data.bin" && cd test/cli/output/work_ssh/repo && bit --remote other verify --full --no-repair
+<<<
+>>>2 /Metadata mismatch: data\.bin/
+>>>= 1
+
+# ---- A pull doesn't take files that don't match ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit pull
+<<<
+>>>2 /Remote working tree does not match/
+>>>= 1
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit --remote other repair && cmp data.bin "../other's repo/data.bin"
+<<<
+>>> /\[REPAIRED\] data\.bin/
+>>>= 0
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit --remote other verify --full
+<<<
+>>> /\[OK\] All/
+>>>= 0
+
+# =============================================================================
+# The other computer can't be used
+# =============================================================================
+
+# ---- No server: an error, and nothing is created here ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit remote add off "ssh://bit-test-stopped$PWD/../off" && bit push off
+<<<
+>>>2 /SSH connection to ssh:.* failed/
+>>>= 1
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit pull off
+<<<
+>>>2 /SSH connection to ssh:.* failed/
+>>>= 1
+
+cd test/cli/output/work_ssh && ls -d off repo/ssh*
+<<<
+>>>
+>>>2 /No such file/
+>>>= 2
+
+# ---- No bit there, and one that doesn't know the command ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit config remote.other.bitpath /no/such/bit && bit fetch other
+<<<
+>>>2 /bit was not found on the other computer/
+>>>= 1
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit config remote.other.bitpath true && bit fetch other
+<<<
+>>>2 /doesn't fit this one/
+>>>= 1
+
+cd test/cli/output/work_ssh/repo && bit config --unset remote.other.bitpath
+<<<
+>>>= 0
+
+# ---- A folder with other files is not taken over ----
+. test/cli/output/work_ssh/env && mkdir -p test/cli/output/work_ssh/photos && touch test/cli/output/work_ssh/photos/a.jpg && cd test/cli/output/work_ssh/repo && bit remote add photos "ssh://bit-test-host${PWD%/repo}/photos" && bit push photos
+<<<
+>>>2 /Found existing files: a\.jpg/
+>>>= 1
+
+# ---- A folder used before is missing now: its drive may not be mounted ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh && mv "other's repo" away && cd repo && bit push
+<<<
+>>>2 /was used before, but its folder is now empty or missing/
+>>>= 1
+
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh && test ! -e "other's repo" && cd repo && bit push --init > ../push.log && cd .. && diff -r -x .bit repo "other's repo" && echo same
+<<<
+>>>
+same
+>>>= 0
+
+# ---- History only is refused: files would be missing there ----
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh/repo && bit push --metadata-only
+<<<
+>>>2 /--metadata-only can't be used/
+>>>= 1
+
+# ---- CLEANUP ----
+bash test/cli/ssh-server.sh stop test/cli/output/work_ssh; rm -rf test/cli/output/work_ssh 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

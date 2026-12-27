@@ -216,6 +216,7 @@ bit commit -m "Add raw footage"
 bit remote add origin gdrive:Projects/footage
 # or: bit remote add backup E:\Backup
 # or: bit remote add github git@github.com:user/repo.git  # metadata only
+# or: bit remote add laptop ssh://me@laptop/~/myproject   # a folder on another computer
 
 # Push files to remote
 bit push

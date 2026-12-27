@@ -271,8 +271,12 @@ commandRegistry =
                         , "committed metadata before pushing (proof of possession)."
                         , ""
                         , "If no remote is specified, pushes to the configured upstream remote."
-                        , "Use 'bit push -u <remote>' to set upstream tracking." ]
+                        , "Use 'bit push -u <remote>' to set upstream tracking."
+                        , ""
+                        , "If the folder of a filesystem or SSH remote used before is now empty or"
+                        , "missing, the push stops: its drive is probably not mounted." ]
         , cmdOptions  = [ HelpItem "-u, --set-upstream <remote>" "Push and set upstream tracking"
+                        , HelpItem "--init" "Start a new repository in an empty or missing remote folder"
                         , HelpItem "--force" "Force push (skip ancestry check)"
                         , HelpItem "--force-with-lease" "Force push if remote matches expected state" ]
         , cmdExamples = [ HelpItem "bit push" "Push to default remote"
@@ -322,12 +326,20 @@ commandRegistry =
         , cmdDesc     = [ "Add a named remote pointing to the given URL."
                         , "Does not set upstream tracking (use 'bit push -u' for that)."
                         , ""
+                        , "An ssh:// address is a bit repository on another computer, with its"
+                        , "files in place. bit and git must be installed there, and rclone 1.64 or"
+                        , "newer here. If bit isn't found there:"
+                        , "  bit config remote.<name>.bitpath /path/to/bit"
+                        , "ssh://git@... and addresses that end in .git are git remotes, which only"
+                        , "get the history."
+                        , ""
                         , "For network shares under Git Bash / MINGW, use forward slashes:"
                         , "  //server/share/path   (not \\\\server\\share\\path)" ]
         , cmdOptions  = []
         , cmdExamples = [ HelpItem "bit remote add origin gdrive:Projects/foo" "Add a cloud remote"
                         , HelpItem "bit remote add backup /mnt/usb/myproject" "Add a filesystem remote"
-                        , HelpItem "bit remote add nas //server/share/project" "Add a network share" ]
+                        , HelpItem "bit remote add nas //server/share/project" "Add a network share"
+                        , HelpItem "bit remote add laptop ssh://me@laptop/~/myproject" "Add a folder on another computer" ]
         }
     , CommandHelp
         { cmdName     = "remote show"

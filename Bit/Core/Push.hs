@@ -6,6 +6,8 @@
 
 module Bit.Core.Push
     ( push
+    , PushOptions(..)
+    , EmptyRemotePolicy(..)
     , pushBundle
     , uploadToRemote
     , cleanupTemp
@@ -25,7 +27,7 @@ import Bit.Config.Paths (bundleForRemote, bundleCwdPath, fromCwdPath, bundleGitR
 import Bit.Utils (toPosix)
 import qualified Data.List as List
 import System.IO (stderr, hPutStrLn)
-import Bit.Remote (Remote, remoteName, remoteUrl, RemoteState(..), FetchResult(..), displayRemote, RemotePath(..))
+import Bit.Remote (Remote, remoteName, remoteUrl, remoteSsh, RemoteState(..), FetchResult(..), displayRemote, RemotePath(..))
 import Bit.Domain.Plan (RcloneAction(..))
 import Bit.Types (BitM, BitEnv(..), ForceMode(..), unPath, Hash(..), HashAlgo(..))
 import Control.Monad.Trans.Reader (asks)
@@ -60,32 +62,63 @@ import Data.Set (Set)
 import Bit.Remote.ChunkIndex (queryRemoteBlobs)
 import Bit.Remote.PushedBlobsCache (readPushedBlobs, writePushedBlobs)
 import qualified Bit.Core.Locks as Locks
+import qualified Bit.Core.Ssh as Ssh
+import Bit.Ssh.Target (SshTarget)
+import Data.Foldable (traverse_)
+import Data.Maybe (isJust)
 
 -- ============================================================================
 -- Push seam: the only difference between cloud and filesystem push
 -- ============================================================================
 
--- | Transport seam for push. Exactly the two operations that differ between
--- cloud (bundle-based) and filesystem (git-native) transports. Everything
--- else — classifyRemoteState, syncRemoteFiles, ancestry checks, force modes,
--- verification — is shared code.
+-- | Transport seam for push. Exactly the operations that differ between the
+-- transports: cloud (bundle-based), filesystem (git-native) and SSH. Everything
+-- else — ancestry checks, force modes, locks, verification — is shared code.
 data PushSeam = PushSeam
-    { ptFetchHistory :: IO (Maybe String)  -- ^ Fetch remote history, return remote hash
-    , ptPushMetadata :: IO ()              -- ^ Push metadata to remote after file sync
+    { ptFetchHistory :: IO (Maybe String)          -- ^ Fetch remote history, return remote hash
+    , ptSyncFiles    :: Maybe String -> Device.RemoteLayout -> BitM ()
+                                                   -- ^ Sync files, given the remote hash
+    , ptPushMetadata :: Maybe String -> IO ()      -- ^ Push metadata after file sync, given the remote hash
+    }
+
+-- | What to do with an empty or missing folder of a remote used before. Most
+-- likely its drive isn't mounted, and a new repository would end up on this disk.
+data EmptyRemotePolicy = StopIfUsedBefore | InitializeAgain
+
+data PushOptions = PushOptions
+    { pushMetadataOnly :: Bool
+    , pushEmptyRemote  :: EmptyRemotePolicy
     }
 
 -- | Build a cloud push seam (bundle-based metadata transport via rclone).
 mkCloudSeam :: Remote -> PushSeam
 mkCloudSeam remote = PushSeam
     { ptFetchHistory = cloudFetchHistory remote
-    , ptPushMetadata = cloudPushMetadata remote
+    , ptSyncFiles    = syncRemoteFiles
+    , ptPushMetadata = \_ -> cloudPushMetadata remote
     }
 
 -- | Build a filesystem push seam (native git fetch/pull for metadata transport).
 mkFilesystemSeam :: FilePath -> Remote -> PushSeam
 mkFilesystemSeam cwd remote = PushSeam
     { ptFetchHistory = filesystemFetchHistory cwd remote
-    , ptPushMetadata = filesystemPushMetadata cwd remote
+    , ptSyncFiles    = syncRemoteFiles
+    , ptPushMetadata = \_ -> filesystemPushMetadata cwd remote
+    }
+
+-- | Build an SSH push seam. History and files reach the other computer over
+-- ssh, and bit there moves its own branch when the files are in place.
+mkSshSeam :: Remote -> SshTarget -> PushSeam
+mkSshSeam remote target = PushSeam
+    { ptFetchHistory = do
+        Ssh.sshFetchHistory remote target
+        Git.getRemoteTrackingHash (remoteName remote)
+    , ptSyncFiles = \mRemoteHash _layout -> do
+        cwd <- asks envCwd
+        Ssh.sshSyncFiles remote target mRemoteHash $ \copyPaths -> do
+            refuseLockedFiles remote copyPaths
+            liftIO $ verifyPossession cwd copyPaths
+    , ptPushMetadata = Ssh.sshFinishPush remote target
     }
 
 -- | Build a git-native push seam for metadata-only remotes (GitHub, GitLab, bare repos).
@@ -98,7 +131,8 @@ mkGitSeam remote = PushSeam
         if code == ExitSuccess
             then Git.getRemoteTrackingHash name
             else pure Nothing
-    , ptPushMetadata = do
+    , ptSyncFiles = syncRemoteFiles
+    , ptPushMetadata = \_ -> do
         let name = remoteName remote
         (code, _, err) <- Git.runGitWithOutput ["push", name, "main"]
         when (code /= ExitSuccess) $ do
@@ -251,7 +285,8 @@ mkFilesystemMetadataSeam _cwd remote = PushSeam
                 if code == ExitSuccess
                     then Git.getRemoteTrackingHash name
                     else pure Nothing
-    , ptPushMetadata = do
+    , ptSyncFiles = syncRemoteFiles
+    , ptPushMetadata = \_ -> do
         let name = remoteName remote
             remotePath = remoteUrl remote
         kind <- detectRemoteGitKind remotePath
@@ -291,8 +326,8 @@ mkFilesystemMetadataSeam _cwd remote = PushSeam
 -- Unified push entry point
 -- ============================================================================
 
-push :: Bool -> BitM ()
-push metadataOnly = withRemote $ \remote -> do
+push :: PushOptions -> BitM ()
+push opts = withRemote $ \remote -> do
     cwd <- asks envCwd
 
     -- Read layout for all remote types
@@ -300,10 +335,11 @@ push metadataOnly = withRemote $ \remote -> do
     isFs <- isFilesystemRemote remote
     rawLayout <- liftIO $ Device.readRemoteLayout cwd (remoteName remote)
     -- Seam selection uses the real layout; sync decisions use the effective layout
-    let layout = if metadataOnly then Device.LayoutMetadata else rawLayout
+    let layout = if pushMetadataOnly opts then Device.LayoutMetadata else rawLayout
 
     -- 1. Detect transport mode and build seam (based on real remote config)
     let seam = case (mType, rawLayout) of
+            _ | Just target <- remoteSsh remote -> mkSshSeam remote target
             (Just Device.RemoteGit, _)       -> mkGitSeam remote
             (_, Device.LayoutMetadata)        -> case mType of
                 Just Device.RemoteCloud       -> mkCloudSeam remote
@@ -312,6 +348,13 @@ push metadataOnly = withRemote $ \remote -> do
             _ | isFs                          -> mkFilesystemSeam cwd remote
             _                                 -> mkCloudSeam remote
 
+    -- An SSH remote is a repository that someone works in: its history must not
+    -- name files that aren't there.
+    when (isJust (remoteSsh remote) && pushMetadataOnly opts) $ liftIO $ do
+        hPutStrLn stderr "error: --metadata-only can't be used to push to an SSH remote."
+        hPutStrLn stderr "hint: 'bit remote add <name> <url> --metadata-only' adds one that only gets the history."
+        exitWith (ExitFailure 1)
+
     -- 3. For git/metadata-only remotes, skip classifyRemoteState (uses rclone listing).
     -- Instead, try fetch directly and dispatch based on result.
     -- Use rawLayout for dispatch (seam selection matches remote config).
@@ -319,6 +362,9 @@ push metadataOnly = withRemote $ \remote -> do
         then do
             liftIO $ putStrLn $ "Pushing metadata to: " ++ displayRemote remote
             preHash <- liftIO $ Git.getRemoteTrackingHash (remoteName remote)
+            when (isFs && isJust preHash) $ liftIO $ do
+                kind <- detectRemoteGitKind (remoteUrl remote)
+                when (kind == RemoteIsEmpty) $ checkEmptyRemote remote (pushEmptyRemote opts)
             mRemoteHash <- liftIO $ ptFetchHistory seam
             case mRemoteHash of
                 Just _ -> processExistingRemote remote seam preHash mRemoteHash layout
@@ -326,12 +372,16 @@ push metadataOnly = withRemote $ \remote -> do
         else do
             -- Classify remote state (works for both cloud and filesystem via rclone)
             liftIO $ putStrLn $ "Inspecting remote: " ++ displayRemote remote
-            state <- liftIO $ classifyRemoteState remote
+            state <- liftIO $ maybe (classifyRemoteState remote) (Ssh.sshRemoteState remote) (remoteSsh remote)
 
             -- 4. Handle states
             case state of
                 StateEmpty -> do
+                    usedBefore <- liftIO $ isJust <$> Git.getRemoteTrackingHash (remoteName remote)
+                    when (usedBefore && (isFs || isJust (remoteSsh remote))) $
+                        liftIO $ checkEmptyRemote remote (pushEmptyRemote opts)
                     liftIO $ putStrLn "Remote is empty. Initializing..."
+                    liftIO $ traverse_ (Ssh.sshInitialize remote) (remoteSsh remote)
                     -- Filesystem: create and initialize remote repo structure
                     when isFs $ liftIO $ do
                         let remotePath = remoteUrl remote
@@ -351,6 +401,15 @@ push metadataOnly = withRemote $ \remote -> do
 
                 StateNetworkError err ->
                     liftIO $ hPutStrLn stderr $ "Aborting: Network error -> " ++ err
+
+-- | Called for a remote used before whose folder is empty or missing.
+checkEmptyRemote :: Remote -> EmptyRemotePolicy -> IO ()
+checkEmptyRemote _ InitializeAgain = pure ()
+checkEmptyRemote remote StopIfUsedBefore = do
+    hPutStrLn stderr $ "error: Remote " ++ displayRemote remote ++ " was used before, but its folder is now empty or missing."
+    hPutStrLn stderr "Its drive or network share is probably not mounted. Nothing was written."
+    hPutStrLn stderr "hint: To start a new repository there, run the push with --init."
+    exitWith (ExitFailure 1)
 
 -- ============================================================================
 -- Push state handlers
@@ -410,6 +469,7 @@ handleNonBit seam remote samples layout = do
     case fMode of
         Force -> do
             liftIO $ hPutStrLn stderr "Warning: --force used. Overwriting non-bit remote..."
+            liftIO $ traverse_ (Ssh.sshInitialize remote) (remoteSsh remote)
             executePush seam remote Nothing layout
         _ -> liftIO $ do
             hPutStrLn stderr "-------------------------------------------------------"
@@ -417,6 +477,7 @@ handleNonBit seam remote samples layout = do
             hPutStrLn stderr $ "Found existing files: " ++ List.intercalate ", " samples
             hPutStrLn stderr "To initialize anyway (destructive): bit push --force"
             hPutStrLn stderr "-------------------------------------------------------"
+            when (isJust (remoteSsh remote)) $ exitWith (ExitFailure 1)
 
 -- ============================================================================
 -- Push execution (shared code for both transports)
@@ -427,7 +488,7 @@ handleNonBit seam remote samples layout = do
 executePush :: PushSeam -> Remote -> Maybe String -> Device.RemoteLayout -> BitM ()
 executePush seam remote mRemoteHash layout = do
     unless (layout == Device.LayoutMetadata) $
-        syncRemoteFiles mRemoteHash layout
+        ptSyncFiles seam mRemoteHash layout
     -- Skip metadata push when remote is already at our HEAD (avoids slow
     -- no-op git pull over network paths like \\tsclient\...)
     localHead <- liftIO getLocalHeadE
@@ -436,7 +497,7 @@ executePush seam remote mRemoteHash layout = do
             _                  -> False
     unless alreadyAtHead $ liftIO $ do
         putStrLn "Updating remote metadata..."
-        ptPushMetadata seam
+        ptPushMetadata seam mRemoteHash
     liftIO $ void $ Git.updateRemoteTrackingBranchToHead (remoteName remote)
     liftIO $ putStrLn "Push complete."
 
@@ -459,25 +520,9 @@ syncRemoteFiles mRemoteHash layout = withRemote $ \remote -> do
                 copyPaths = [unPath src | Copy src _ <- copies]
             -- Lock enforcement: refuse to push files locked by another owner,
             -- unless --force. Skipped for metadata-only remotes (no rclone locks).
-            forceMode <- asks envForceMode
-            when (forceMode == NoForce && layout /= Device.LayoutMetadata && not (null copyPaths)) $ do
-                blocked <- liftIO $ Locks.locksBlockingPush remote copyPaths
-                unless (null blocked) $ liftIO $ do
-                    hPutStrLn stderr "error: refusing to push files locked by another owner:"
-                    forM_ blocked $ \(p, who) ->
-                        hPutStrLn stderr $ "  " ++ p ++ " -- locked by " ++ who
-                    hPutStrLn stderr "hint: coordinate with the owner, run 'bit unlock', or push with --force to override."
-                    exitWith (ExitFailure 1)
+            unless (layout == Device.LayoutMetadata || null copyPaths) $ refuseLockedFiles remote copyPaths
             -- Proof of possession: verify only the files being synced
-            unless (null copyPaths || layout == Device.LayoutMetadata) $ liftIO $ do
-                putStrLn $ "Verifying " ++ show (length copyPaths) ++ " file(s) to sync..."
-                result <- Verify.verifyFiles cwd copyPaths
-                unless (null result.vrIssues) $ do
-                    hPutStrLn stderr $ "error: Working tree does not match metadata (" ++ show (length result.vrIssues) ++ " issues)."
-                    mapM_ (printVerifyIssue id) result.vrIssues
-                    hPutStrLn stderr "hint: Run 'bit verify' to see all mismatches."
-                    hPutStrLn stderr "hint: Run 'bit add' to update metadata, or 'bit restore' to restore files."
-                    exitWith (ExitFailure 1)
+            unless (null copyPaths || layout == Device.LayoutMetadata) $ liftIO $ verifyPossession cwd copyPaths
             -- Upload the files' blobs to the remote CAS (both full and bare).
             -- Only solid mode populates the local CAS, so in lite mode there is
             -- usually nothing to upload and this step is skipped.
@@ -502,6 +547,31 @@ syncRemoteFiles mRemoteHash layout = withRemote $ \remote -> do
   where
     isCopy (Copy _ _) = True
     isCopy _          = False
+
+-- | Stop if someone else has locked a file to be pushed, unless forced.
+refuseLockedFiles :: Remote -> [FilePath] -> BitM ()
+refuseLockedFiles remote copyPaths = do
+    forceMode <- asks envForceMode
+    when (forceMode == NoForce) $ do
+        blocked <- liftIO $ Locks.locksBlockingPush remote copyPaths
+        unless (null blocked) $ liftIO $ do
+            hPutStrLn stderr "error: refusing to push files locked by another owner:"
+            forM_ blocked $ \(p, who) ->
+                hPutStrLn stderr $ "  " ++ p ++ " -- locked by " ++ who
+            hPutStrLn stderr "hint: coordinate with the owner, run 'bit unlock', or push with --force to override."
+            exitWith (ExitFailure 1)
+
+-- | Proof of possession: stop if a file to be pushed doesn't match its metadata.
+verifyPossession :: FilePath -> [FilePath] -> IO ()
+verifyPossession cwd copyPaths = do
+    putStrLn $ "Verifying " ++ show (length copyPaths) ++ " file(s) to sync..."
+    result <- Verify.verifyFiles cwd copyPaths
+    unless (null result.vrIssues) $ do
+        hPutStrLn stderr $ "error: Working tree does not match metadata (" ++ show (length result.vrIssues) ++ " issues)."
+        mapM_ (printVerifyIssue id) result.vrIssues
+        hPutStrLn stderr "hint: Run 'bit verify' to see all mismatches."
+        hPutStrLn stderr "hint: Run 'bit add' to update metadata, or 'bit restore' to restore files."
+        exitWith (ExitFailure 1)
 
 -- | What a push can upload to the remote CAS: only content that is actually in
 -- the local CAS.

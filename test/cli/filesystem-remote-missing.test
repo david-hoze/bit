@@ -1,0 +1,57 @@
+# =============================================================================
+# Filesystem Remote Missing - the folder of a remote used before is gone
+#
+# Most likely its drive isn't mounted. A push used to start a new repository at
+# the mount point, so the "backup" landed on the same disk as the original.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_fsmissing 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ---- SETUP: the first push to an empty folder needs no flag ----
+mkdir -p test/cli/output/work_fsmissing/repo test/cli/output/work_fsmissing/drive && cd test/cli/output/work_fsmissing/repo && bit init && echo a > a.txt && bit add . && bit commit -m first && bit remote add usb ../drive && bit push -u usb
+<<<
+>>> /Push complete/
+>>>= 0
+
+# ---- "Unmounted": the mount point is an empty folder ----
+cd test/cli/output/work_fsmissing && mv drive elsewhere && mkdir drive && cd repo && bit push
+<<<
+>>>2 /was used before, but its folder is now empty or missing/
+>>>= 1
+
+ls -A test/cli/output/work_fsmissing/drive
+<<<
+>>>
+>>>= 0
+
+# ---- The folder itself is missing ----
+cd test/cli/output/work_fsmissing && rmdir drive && cd repo && bit push
+<<<
+>>>2 /probably not mounted/
+>>>= 1
+
+ls test/cli/output/work_fsmissing
+<<<
+>>>
+elsewhere
+repo
+>>>= 0
+
+# ---- --init starts a new repository on purpose ----
+cd test/cli/output/work_fsmissing/repo && bit push --init > ../push.log && cat ../drive/a.txt
+<<<
+>>>
+a
+>>>= 0
+
+# ---- CLEANUP ----
+rm -rf test/cli/output/work_fsmissing 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

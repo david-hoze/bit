@@ -88,8 +88,15 @@ jobs:
           git config --global user.name "bit CI"
           git config --global init.defaultBranch main
 
-      - name: Install rclone
-        run: sudo apt-get update && sudo apt-get install -y rclone
+      - name: Install rclone and an SSH server
+        # Ubuntu's rclone (1.60) is too old for SSH remotes, which need its
+        # `ssh` option (1.64). The server is only for ssh-remote.test, which
+        # starts one of its own; run.sh skips that test if there is no sshd.
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/rclone.deb" https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-linux-amd64.deb
+          sudo dpkg -i "$RUNNER_TEMP/rclone.deb"
+          sudo apt-get update && sudo apt-get install -y openssh-server
+          rclone version && test -x /usr/sbin/sshd
 
       - name: Register a dummy gdrive-test rclone remote
         # A few CLI tests use the name `gdrive-test:` to exercise cloud-vs-

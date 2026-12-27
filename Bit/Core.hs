@@ -27,6 +27,8 @@ module Bit.Core
 
       -- Core sync operations
     , push
+    , PushOptions(..)
+    , EmptyRemotePolicy(..)
     , pull
     , fetch
 
@@ -102,7 +104,7 @@ import Bit.Git.Passthrough
     , unsetUpstream
     , syncWorkingTreeFromDiff
     )
-import Bit.Core.Push (push)
+import Bit.Core.Push (push, PushOptions(..), EmptyRemotePolicy(..))
 import Bit.Core.Pull (pull)
 import Bit.Core.Fetch (fetch)
 import Bit.Core.RemoteManagement (remoteAdd, remoteShow)

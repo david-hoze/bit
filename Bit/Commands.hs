@@ -9,7 +9,9 @@ import Bit.Core.Helpers (getLocalHeadE)
 import Control.Monad.IO.Class (liftIO)
 import qualified Bit.Scan.Local as Scan  -- Only for the pre-scan in runCommand
 import qualified Bit.Core.Submodule as Submodule
-import Bit.Remote (getDefaultRemote, getUpstreamRemote, resolveRemote)
+import Bit.Remote (getDefaultRemote, getUpstreamRemote, remoteSsh, resolveRemote)
+import Bit.Core.Receive (receivePush)
+import Bit.Ssh.Protocol (receiveCommand)
 import qualified Bit.Device.Identity as Device
 import Bit.IO.Concurrency (Concurrency(..))
 import qualified Bit.Device.RemoteWorkspace as RemoteWorkspace
@@ -22,6 +24,7 @@ import Control.Monad (when, unless, void)
 import qualified System.Directory as Dir
 import qualified Bit.Git.Run as Git
 import Data.List (dropWhileEnd, intercalate, isPrefixOf, stripPrefix)
+import Data.Maybe (isJust)
 import qualified System.Info
 -- Strict IO imports to avoid Windows file locking issues
 import qualified Data.ByteString as BS
@@ -59,6 +62,8 @@ run = do
         ["--help"]       -> printMainHelp >> exitSuccess
         _ | isGitGlobalFlag args -> Git.runGitGlobal args >>= exitWith
         ("-C":dir:rest) -> handleDashC dir rest
+        -- Internal: the other computer's side of an SSH remote
+        (name:rest) | name == receiveCommand -> receivePush rest
         _  -> case extractRemoteTarget args of
             RemoteError msg -> do
                 hPutStrLn stderr $ "fatal: " ++ msg
@@ -450,9 +455,9 @@ runRemoteCommand remoteName args = do
                 rejectFilesystem = do
                     mType <- Device.readRemoteType cwd remoteName
                     let isFs = maybe False Device.isFilesystemType mType
-                    when isFs $ do
+                    when (isFs || isJust (remoteSsh remote)) $ do
                         hPutStrLn stderr "Remote workspaces are only supported for cloud remotes."
-                        hPutStrLn stderr "For filesystem remotes, navigate to the directory and run bit commands there."
+                        hPutStrLn stderr "For filesystem and SSH remotes, navigate to the directory and run bit commands there."
                         exitWith (ExitFailure 1)
                 rejectMetadataOnly = do
                     layout <- Device.readRemoteLayout cwd remoteName
@@ -483,11 +488,11 @@ runRemoteCommand remoteName args = do
                     exitWith (ExitFailure 1)
 
 -- | Helper function to push with upstream tracking
-pushWithUpstream :: BitEnv -> FilePath -> Bool -> String -> IO ()
-pushWithUpstream env cwd metaOnly name = do
+pushWithUpstream :: BitEnv -> FilePath -> Bit.PushOptions -> String -> IO ()
+pushWithUpstream env cwd pushOpts name = do
     mNamedRemote <- resolveRemote cwd name
     let envWithRemote = env { envRemote = mNamedRemote }
-    runBitM envWithRemote (Bit.push metaOnly)
+    runBitM envWithRemote (Bit.push pushOpts)
     -- After successful push, set upstream tracking
     void $ Git.setupBranchTrackingFor name
     putStrLn $ "branch 'main' set up to track '" ++ name ++ "/main'."
@@ -759,7 +764,7 @@ runCommand args = do
             env <- baseEnv
             mNamedRemote <- resolveRemote cwd name
             runBitM env { envRemote = mNamedRemote } action
-    let runPushWithUpstream metaOnly name = baseEnv >>= \env -> pushWithUpstream env cwd metaOnly name
+    let runPushWithUpstream pushOpts name = baseEnv >>= \env -> pushWithUpstream env cwd pushOpts name
     let isPush ("push":_) = True
         isPush _ = False
 
@@ -832,15 +837,18 @@ runCommand args = do
         ("revert":rest)                 -> runBase (Bit.revert rest) >>= exitWith
         
         -- push (no scan needed — uses git metadata diff; requires upstream)
-        -- Filter -f and --metadata-only from push args
+        -- Filter -f, --metadata-only and --init from push args
         _ | isPush cmd -> do
-            let filtered = filter (`notElem` ["-f", "--metadata-only"]) cmd
-                metaOnly = "--metadata-only" `elem` cmd
+            let filtered = filter (`notElem` ["-f", "--metadata-only", "--init"]) cmd
+                pushOpts = Bit.PushOptions
+                    { Bit.pushMetadataOnly = "--metadata-only" `elem` cmd
+                    , Bit.pushEmptyRemote  = if "--init" `elem` cmd then Bit.InitializeAgain else Bit.StopIfUsedBefore
+                    }
             case filtered of
-                ["push"]                        -> runUpstream (Bit.push metaOnly)
-                ["push", "-u", name]            -> runPushWithUpstream metaOnly name
-                ["push", "--set-upstream", name] -> runPushWithUpstream metaOnly name
-                ["push", name]                  -> runBaseWithRemote name (Bit.push metaOnly)
+                ["push"]                        -> runUpstream (Bit.push pushOpts)
+                ["push", "-u", name]            -> runPushWithUpstream pushOpts name
+                ["push", "--set-upstream", name] -> runPushWithUpstream pushOpts name
+                ["push", name]                  -> runBaseWithRemote name (Bit.push pushOpts)
                 _ -> Git.runGitRaw cmd >>= exitWith
 
         -- submodule (git submodule, with the user's directory as work tree)

@@ -40,7 +40,7 @@ import qualified Bit.Scan.Local as Scan
 import Bit.Scan.Local (HashMode(..))
 import Bit.CAS (hasBlobInCas, writeBlobToCas)
 import Bit.CDC.Manifest (readManifestFromCas)
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import qualified Bit.Scan.Fsck as Fsck
 import Bit.Config.Paths (bundleForRemote, bitIndexPath)
 import Bit.Progress.Report (reportProgress, clearProgress, enableProgressMode, disableProgressMode)
@@ -52,11 +52,14 @@ import qualified Bit.Rclone.Run as Transport
 import qualified Bit.Git.Run as Git
 
 import Bit.Core.Helpers (printVerifyIssue, isFilesystemRemote)
-import Bit.Core.Fetch (fetchRemoteBundle, saveFetchedBundle, FetchOutcome(..))
-import Bit.Remote (Remote, remoteName, remoteUrl, resolveRemote)
+import Bit.Core.Fetch (fetchSshHistory, fetchRemoteBundle, saveFetchedBundle, FetchOutcome(..))
+import Bit.Remote (Remote, remoteName, remoteUrl, remoteSsh, resolveRemote)
 import qualified Bit.Rclone.Sync as Sync
 import qualified Bit.Device.Identity as Device
 import qualified Bit.IO.Platform as Platform
+import qualified Bit.Core.Ssh as Ssh
+import Bit.Ssh.Protocol (VerifyDepth(..))
+import Bit.Ssh.Target (SshTarget)
 
 -- | Whether to verify local working tree or a specific remote.
 data VerifyTarget = VerifyLocal | VerifyRemotePath Remote
@@ -68,7 +71,8 @@ data RepairMode = PromptRepair | AutoRepair | NoRepair
 
 -- | Verify files at the target. Reports issues and offers/performs repair.
 -- The 'HashMode' applies to local and filesystem targets. Cloud remotes report
--- hashes without reading the files, so they are always checked by hash.
+-- hashes without reading the files, so they are always checked by hash. SSH
+-- remotes hash on the other computer, so only --size-only leaves that out.
 verify :: VerifyTarget -> HashMode -> RepairMode -> Concurrency -> BitM ()
 verify VerifyLocal hashMode repairMode concurrency = do
     cwd <- asks envCwd
@@ -79,9 +83,11 @@ verify (VerifyRemotePath remote) hashMode repairMode concurrency = do
     cwd <- asks envCwd
     bitDir <- asks envBitDir
     isFs <- isFilesystemRemote remote
-    if isFs
-        then liftIO $ verifyFilesystem cwd bitDir (remoteUrl remote) (Just remote) hashMode repairMode concurrency
-        else liftIO $ verifyCloud cwd bitDir remote repairMode concurrency
+    liftIO $ case remoteSsh remote of
+        Just target -> verifySsh cwd remote target hashMode repairMode concurrency
+        Nothing
+            | isFs      -> verifyFilesystem cwd bitDir (remoteUrl remote) (Just remote) hashMode repairMode concurrency
+            | otherwise -> verifyCloud cwd bitDir remote repairMode concurrency
 
 -- | Repair = verify with AutoRepair.
 repair :: VerifyTarget -> Concurrency -> BitM ()
@@ -100,7 +106,8 @@ hydrate concurrency = do
             cwd <- asks envCwd
             isFs <- isFilesystemRemote remote
             -- For cloud remotes, fetch the bundle first (needed for CAS metadata)
-            unless isFs $ liftIO $ do
+            liftIO $ traverse_ (fetchSshHistory remote) (remoteSsh remote)
+            unless (isFs || isJust (remoteSsh remote)) $ liftIO $ do
                 maybeBundlePath <- fetchRemoteBundle remote
                 case maybeBundlePath of
                     Nothing -> do
@@ -164,6 +171,31 @@ verifyFilesystem cwd bitDir targetPath mTargetRemote hashMode repairMode concurr
         loadTextPaths = Verify.loadCommittedTextPaths indexDir
     unless (null result.vrIssues) $
         repairFlow cwd loadMeta loadTextPaths mTargetRemote result.vrIssues repairMode concurrency
+
+-- ============================================================================
+-- SSH verify (bit on the other computer does it)
+-- ============================================================================
+
+-- | Have bit on the other computer compare its files with its last commit.
+verifySsh :: FilePath -> Remote -> SshTarget -> HashMode -> RepairMode -> Concurrency -> IO ()
+verifySsh cwd remote target hashMode repairMode concurrency = do
+    putStrLn $ "Verifying remote '" ++ remoteName remote ++ "' files..."
+    fetchSshHistory remote target
+    (result, sizeOnlyCount) <- Ssh.sshVerify remote target $ case hashMode of
+        HashSizeOnly -> VerifySizes
+        _            -> VerifyFull
+    printVerifyResult result sizeOnlyCount
+    when (sizeOnlyCount > 0) $
+        putStrLn $ "Checked sizes only; run 'bit --remote " ++ remoteName remote ++ " verify --full' to hash."
+    let entries = loadTrackingMetadata (remoteName remote)
+    unless (null result.vrIssues) $
+        repairFlow cwd (Verify.binaryEntries <$> entries) (Set.fromList . Verify.textEntryPaths <$> entries)
+            (Just remote) result.vrIssues repairMode concurrency
+
+-- | The files in a remote's last fetched commit.
+loadTrackingMetadata :: String -> IO [Verify.MetadataEntry]
+loadTrackingMetadata name = Git.getRemoteTrackingHash name
+    >>= maybe (pure []) (\hash -> Verify.loadMetadata (Verify.FromCommit hash) Sequential)
 
 -- ============================================================================
 -- Cloud verify (uses bundle + rclone)
@@ -348,9 +380,15 @@ repairTextFiles cwd Nothing paths = repairTextLocal cwd paths
 repairTextFiles cwd (Just remote) paths = do
     mType <- Device.readRemoteType cwd (remoteName remote)
     let isFs = maybe False Device.isFilesystemType mType
-    if isFs
-        then repairTextFilesystem remote paths
-        else repairTextCloud remote paths
+    case remoteSsh remote of
+        Just _ -> do
+            mHash <- Git.getRemoteTrackingHash (remoteName remote)
+            repairTextUpload mHash remote paths
+        Nothing
+            | isFs      -> repairTextFilesystem remote paths
+            | otherwise -> do
+                mHash <- Git.getHashFromBundle (bundleForRemote (remoteName remote))
+                repairTextUpload mHash remote paths
 
 -- | Restore text files locally: git restore in index repo, then copy to working dir.
 repairTextLocal :: FilePath -> [Path] -> IO [RepairResult]
@@ -383,13 +421,12 @@ repairTextFilesystem remote paths = do
             pure (Repaired p)
         _ -> pure [RepairFailed p ("git restore failed: " ++ err) | p <- paths]
 
--- | Restore text files on a cloud remote: read from bundle commit, upload via rclone.
-repairTextCloud :: Remote -> [Path] -> IO [RepairResult]
-repairTextCloud remote paths = do
-    let bundleName = bundleForRemote (remoteName remote)
-    mHash <- Git.getHashFromBundle bundleName
+-- | Restore text files on a cloud or SSH remote: read them from the remote's
+-- commit, upload via rclone.
+repairTextUpload :: Maybe String -> Remote -> [Path] -> IO [RepairResult]
+repairTextUpload mHash remote paths =
     case mHash of
-        Nothing -> pure [RepairFailed p "no bundle hash available" | p <- paths]
+        Nothing -> pure [RepairFailed p "the remote's last commit is not known" | p <- paths]
         Just hash -> forM paths $ \p -> do
             (code, content, _) <- Git.runGitWithOutput ["show", hash ++ ":" ++ unPath p]
             case code of
@@ -434,11 +471,11 @@ loadRepairSources cwd excludeName includeLocal = do
             Just remote -> do
                 mType <- Device.readRemoteType cwd name
                 let isFs = maybe False Device.isFilesystemType mType
-                meta <- if isFs
-                    then Verify.loadCommittedBinaryMetadata (remoteUrl remote </> ".bit" </> "index")
-                    else do
-                        entries <- Verify.loadMetadataFromBundle (bundleForRemote name)
-                        pure (Verify.binaryEntries entries)
+                meta <- case remoteSsh remote of
+                    Just _ -> Verify.binaryEntries <$> loadTrackingMetadata name
+                    Nothing
+                        | isFs      -> Verify.loadCommittedBinaryMetadata (remoteUrl remote </> ".bit" </> "index")
+                        | otherwise -> Verify.binaryEntries <$> Verify.loadMetadataFromBundle (bundleForRemote name)
                 if null meta
                     then pure []
                     else pure [RemoteSource remote meta]
