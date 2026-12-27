@@ -346,7 +346,7 @@ page — no toolchain required. Each archive contains `bit` and `bit-git-router`
 **Linux (x86_64):**
 
 ```bash
-curl -L https://github.com/david-hoze/bit/releases/download/v0.1.6/bit-v0.1.6-Linux-X64.tar.gz | tar xz
+curl -L https://github.com/david-hoze/bit/releases/download/v0.1.7/bit-v0.1.7-Linux-X64.tar.gz | tar xz
 sudo mv bit bit-git-router /usr/local/bin/
 bit --version
 ```
@@ -354,12 +354,12 @@ bit --version
 **macOS (Apple Silicon):**
 
 ```bash
-curl -L https://github.com/david-hoze/bit/releases/download/v0.1.6/bit-v0.1.6-macOS-ARM64.tar.gz | tar xz
+curl -L https://github.com/david-hoze/bit/releases/download/v0.1.7/bit-v0.1.7-macOS-ARM64.tar.gz | tar xz
 sudo mv bit bit-git-router /usr/local/bin/
 bit --version
 ```
 
-**Windows (x86_64):** download `bit-v0.1.6-Windows-X64.zip` from the
+**Windows (x86_64):** download `bit-v0.1.7-Windows-X64.zip` from the
 [Releases](https://github.com/david-hoze/bit/releases/latest) page, extract it,
 and add the folder to your `PATH`.
 
