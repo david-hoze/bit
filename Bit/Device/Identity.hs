@@ -4,8 +4,10 @@
 -- Cloud remotes (rclone) use URL-based identity; filesystem remotes use
 -- UUID + hardware serial (physical) or UUID only (network).
 module Bit.Device.Identity
-  ( -- Types
-    StorageType(..)
+  ( -- Repository
+    resolveBitRoot
+    -- Types
+  , StorageType(..)
   , DeviceInfo(..)
   , RemotePathType(..)
   , RemoteTarget(..)
