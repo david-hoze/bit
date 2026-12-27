@@ -1,0 +1,69 @@
+# =============================================================================
+# Safe Directory - bit adds each path to git's safe.directory only once
+#
+# `git config --add` always appends, so every command used to add another line
+# to the user's global git config.
+#
+# The tests use a global config of their own. It includes the normal one, for
+# the user name that commits need.
+# =============================================================================
+
+# ---- CLEANUP: remove any leftover state from previous runs ----
+rm -rf test/cli/output/work_safedir 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0
+
+# ---- SETUP: a global config with a line of the user's own ----
+mkdir -p test/cli/output/work_safedir/repo test/cli/output/work_safedir/remote test/cli/output/work_safedir/other && cd test/cli/output/work_safedir && git config --file gitconfig include.path "${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}" && git config --file gitconfig safe.directory /some/other/folder
+<<<
+>>>= 0
+
+# ---- init adds one line, commands that follow add none ----
+export GIT_CONFIG_GLOBAL="$PWD/test/cli/output/work_safedir/gitconfig" && cd test/cli/output/work_safedir/repo && bit init && echo a > a.txt && bit add a.txt && bit commit -m a && bit status && bit log && bit status
+<<<
+>>> /1 file changed/
+>>>= 0
+
+git config --file test/cli/output/work_safedir/gitconfig --get-all safe.directory | sed 's|.*/test/cli/|test/cli/|'
+<<<
+>>>
+/some/other/folder
+test/cli/output/work_safedir/repo/.bit/index
+>>>= 0
+
+# ---- push, fetch and pull, twice: no path is listed more than once ----
+export GIT_CONFIG_GLOBAL="$PWD/test/cli/output/work_safedir/gitconfig" && cd test/cli/output/work_safedir/repo && bit remote add origin ../remote && bit push -u origin && echo b > b.txt && bit add b.txt && bit commit -m b && bit push && bit fetch && bit fetch
+<<<
+>>> /Push complete/
+>>>= 0
+
+export GIT_CONFIG_GLOBAL="$PWD/test/cli/output/work_safedir/gitconfig" && cd test/cli/output/work_safedir/other && bit init && bit remote add origin ../remote && bit pull origin && bit pull origin && cat b.txt
+<<<
+>>> /b/
+>>>= 0
+
+git config --file test/cli/output/work_safedir/gitconfig --get-all safe.directory | sort | uniq -d
+<<<
+>>>
+>>>= 0
+
+# ---- With * nothing needs adding ----
+export GIT_CONFIG_GLOBAL="$PWD/test/cli/output/work_safedir/gitconfig2" && git config --file "$GIT_CONFIG_GLOBAL" safe.directory "*" && cd test/cli/output/work_safedir/repo && bit status && git config --file "$GIT_CONFIG_GLOBAL" --get-all safe.directory
+<<<
+>>> /\*/
+>>>= 0
+
+grep -c directory test/cli/output/work_safedir/gitconfig2
+<<<
+>>>
+1
+>>>= 0
+
+# ---- CLEANUP ----
+rm -rf test/cli/output/work_safedir 2>/dev/null; echo cleanup done
+<<<
+>>>
+cleanup done
+>>>= 0

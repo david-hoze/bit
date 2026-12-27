@@ -112,7 +112,7 @@ All imported remotes are metadata-only by definition (they come from a git repo 
 
 When accessing repos on network paths (UNC, USB, NAS), git may report "dubious ownership" because the remote filesystem doesn't record ownership. Bit handles this at two levels:
 
-1. **Proactive**: `ensureSafeDirectory` runs `git config --global --add safe.directory <path>` before accessing remote index paths (in `setIndexPath`, `filesystemFetch`, `filesystemPushMetadata`, `filesystemFetchHistory`).
+1. **Proactive**: `ensureSafeDirectory` adds the path to the global `safe.directory` list, unless the list allows it already (`git config --add` itself always appends), before accessing remote index paths (in `setIndexPath`, `filesystemFetch`, `filesystemPushMetadata`, `filesystemFetchHistory`).
 2. **Reactive**: `withOwnershipFix` is baked into `runGitWithOutput` and `runGitAt` — if any git command fails with "dubious ownership", it adds the safe.directory entry and retries automatically.
 
 ### Filesystem Remote: File Mode and Line Ending Normalization
