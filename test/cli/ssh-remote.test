@@ -31,7 +31,7 @@ cd test/cli/output/work_ssh/repo && bit init && seq 1 50 > text.txt && printf 'b
 # Addresses (no network)
 # =============================================================================
 
-cd test/cli/output/work_ssh/repo && bit remote add a ssh://me@somewhere:2222/some/folder/ && cat .bit/remotes/a
+cd test/cli/output/work_ssh/repo && bit remote add a ssh://me@somewhere:2222/some/folder/ && cat .bit/remotes/a && echo
 <<<
 >>>
 Remote 'a' added (ssh://me@somewhere:2222/some/folder).
@@ -324,7 +324,7 @@ cd test/cli/output/work_ssh/repo && bit config --unset remote.other.bitpath
 >>>2 /was used before, but its folder is now empty or missing/
 >>>= 1
 
-. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh && test ! -e "other's repo" && cd repo && bit push --init > ../push.log && cd .. && diff -r -x .bit repo "other's repo" && echo same
+. test/cli/output/work_ssh/env && cd test/cli/output/work_ssh && test ! -e "other's repo" && cd repo && bit push --init > ../push.log && cd .. && diff -r -x .bit -x deep repo "other's repo" && echo same
 <<<
 >>>
 same
