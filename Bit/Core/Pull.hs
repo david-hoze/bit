@@ -34,7 +34,7 @@ import System.IO (stderr, hPutStrLn)
 import Control.Exception (try, SomeException, throwIO)
 import Bit.Utils (toPosix, filterOutBitPaths, shortRefDisplay)
 import Data.Maybe (maybeToList)
-import Bit.Remote (Remote, remoteName, remoteUrl, RemotePath(..))
+import Bit.Remote (Remote, remoteName, remoteUrl, remoteSsh, remoteAddress, RemotePath(..))
 import Bit.Types (BitM, BitEnv(..), Hash, HashAlgo(..), FileEntry(..), EntryKind(..), syncHash, runBitM, unPath)
 import Control.Monad.Trans.Reader (asks)
 import Control.Monad.IO.Class (liftIO)
@@ -63,9 +63,12 @@ import Bit.Rclone.Sync
     ( syncAllFilesFromHEAD
     , applyMergeToWorkingDir
     )
-import Bit.Core.Fetch (fetchRemoteBundle, saveFetchedBundle, FetchOutcome(..), printFetchBanner)
+import Bit.Core.Fetch (fetchSshHistory, fetchRemoteBundle, saveFetchedBundle, FetchOutcome(..), printFetchBanner)
 import qualified Bit.Device.Identity as Device
 import Bit.Core.Push (RemoteGitKind(..), detectRemoteGitKind)
+import qualified Bit.Core.Ssh as Ssh
+import Bit.Ssh.Protocol (VerifyDepth(..))
+import Bit.Ssh.Target (SshTarget)
 
 -- ============================================================================
 -- PullSeam: abstracts fetch/verify differences between cloud and filesystem
@@ -148,6 +151,33 @@ mkFilesystemPullSeam remote = PullSeam
     name = remoteName remote
     remotePath = remoteUrl remote
 
+-- | SSH pull seam: fetches with git, and has bit on the other computer compare
+-- its files with its last commit.
+mkSshPullSeam :: Remote -> SshTarget -> PullSeam
+mkSshPullSeam remote target = PullSeam
+    { psFetchMetadata = do
+        putStrLn $ "Pulling from SSH remote: " ++ remoteAddress remote
+        fetchSshHistory remote target
+        mHash <- Git.getRemoteTrackingHash name
+        case mHash of
+            Nothing -> do
+                hPutStrLn stderr "error: The remote has no commits yet. Nothing to pull."
+                exitWith (ExitFailure 1)
+            Just _ -> do
+                printFetchBanner name (name ++ "/main")
+                pure True
+    , psVerifyRemote = \_ -> do
+        putStrLn "Verifying remote repository..."
+        (result, _) <- Ssh.sshVerify remote target VerifyCached
+        if null result.vrIssues
+            then putStrLn $ formatVerifiedRemoteFiles result.vrCount
+            else do
+                hPutStrLn stderr $ "error: Remote working tree does not match remote metadata (" ++ show (length result.vrIssues) ++ " issues)."
+                mapM_ (printVerifyIssue id) result.vrIssues
+                dieRemoteVerifyFailed "hint: Run 'bit verify' in the remote repo to see all mismatches."
+    }
+  where name = remoteName remote
+
 -- | Filesystem metadata-only pull seam.
 -- Detects what's at the remote path (plain git repo or bit repo) and fetches
 -- from the appropriate git directory.  No content to verify (metadata-only).
@@ -203,6 +233,7 @@ pull opts = withRemote $ \remote -> do
     -- Seam selection uses real layout; sync decisions use effective layout
     let layout = if pullMetadataOnly opts then Device.LayoutMetadata else rawLayout
     let seam = case (mType, rawLayout) of
+            _ | Just target <- remoteSsh remote -> mkSshPullSeam remote target
             (Just Device.RemoteGit, _)       -> mkGitPullSeam remote
             (_, Device.LayoutMetadata)        -> case mType of
                 Just Device.RemoteCloud       -> mkCloudPullSeam remote

@@ -38,7 +38,7 @@ The `layout: metadata` value is valid for any remote type — git, cloud, filesy
 A new `RemoteType` value covers native git endpoints — hosts and repos that speak the git protocol but have no bit infrastructure:
 
 ```haskell
-data RemoteType = RemoteFilesystem | RemoteDevice | RemoteCloud | RemoteGit
+data RemoteType = RemoteFilesystem | RemoteDevice | RemoteCloud | RemoteGit | RemoteSsh
   deriving (Show, Eq)
 ```
 
@@ -57,7 +57,9 @@ Input URL                              Classification
 ─────────────────────────────────────  ────────────────────────────
 git@github.com:user/foo.git            RemoteGit (SSH git host)
 https://github.com/user/foo.git        RemoteGit (HTTPS git host)
-ssh://git@server/repo.git              RemoteGit (SSH URL)
+ssh://git@server/project               RemoteGit (SSH URL of the user git)
+ssh://user@server/repo.git             RemoteGit (SSH URL ending in .git)
+ssh://user@server/project              RemoteSsh (bit repo on another computer, with files)
 /path/to/repo.git   (bare, no .bit)    RemoteGit (filesystem bare git)
 /path/to/repo/.git  (non-bare, no .bit) RemoteGit (filesystem git)
 gdrive:Projects/foo                    RemoteCloud (rclone)
@@ -71,7 +73,7 @@ gdrive:Projects/foo                    RemoteCloud (rclone)
 
 1. URL ends with `.git` and is not a local path → `RemoteGit`.
 2. URL matches known git host patterns (`git@*`, `ssh://git@*`, `https://github.com/*`, `https://gitlab.com/*`, `https://bitbucket.org/*`, etc.) → `RemoteGit`.
-3. URL uses `ssh://` scheme → `RemoteGit`.
+3. Any other `ssh://` URL → `RemoteSsh`, a full remote (see [Remotes](remotes.md#ssh-remotes)); with `--metadata-only` → `RemoteGit`.
 
 **Filesystem detection** (local/network paths only):
 

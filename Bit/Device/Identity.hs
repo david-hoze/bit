@@ -4,8 +4,10 @@
 -- Cloud remotes (rclone) use URL-based identity; filesystem remotes use
 -- UUID + hardware serial (physical) or UUID only (network).
 module Bit.Device.Identity
-  ( -- Types
-    StorageType(..)
+  ( -- Repository
+    resolveBitRoot
+    -- Types
+  , StorageType(..)
   , DeviceInfo(..)
   , RemotePathType(..)
   , RemoteTarget(..)
@@ -102,6 +104,7 @@ data RemotePathType
   = CloudRemote String       -- Pass to rclone as-is (e.g. "gdrive:Projects/foo")
   | FilesystemPath FilePath  -- Enter device flow
   | GitRemote String         -- Native git URL (e.g. "git@github.com:user/repo.git")
+  | SshRemote String         -- bit repository on another computer (e.g. "ssh://user@host/project")
   deriving (Show, Eq)
 
 -- | Parsed remote target from .rgit/remotes/<name>
@@ -123,13 +126,14 @@ data ResolveResult
   deriving (Show, Eq)
 
 -- | Classification of a remote by transport type.
-data RemoteType = RemoteFilesystem | RemoteDevice | RemoteCloud | RemoteGit
+data RemoteType = RemoteFilesystem | RemoteDevice | RemoteCloud | RemoteGit | RemoteSsh
   deriving (Show, Eq)
 
 -- | True for types that resolve to a local filesystem path.
 isFilesystemType :: RemoteType -> Bool
 isFilesystemType RemoteCloud = False
 isFilesystemType RemoteGit   = False
+isFilesystemType RemoteSsh   = False
 isFilesystemType _           = True
 
 -- ---------------------------------------------------------------------------
@@ -138,6 +142,7 @@ isFilesystemType _           = True
 
 -- | Check if path is a git-native URL, cloud rclone remote, or filesystem path.
 -- Git-native URLs: git@host:path, ssh://git@host/path, https://github.com/..., *.git with :// or @
+-- SSH remote: any other ssh:// address
 -- Cloud: "remotename:path" where remotename is in rclone listremotes.
 classifyRemotePath :: String -> IO RemotePathType
 classifyRemotePath path
@@ -152,6 +157,8 @@ classifyRemotePath path
   -- Any URL ending in .git with :// or @
   | ".git" `List.isSuffixOf` path, "://" `List.isInfixOf` path = pure (GitRemote path)
   | ".git" `List.isSuffixOf` path, any (== '@') path = pure (GitRemote path)
+  -- Any other ssh:// address: a bit repository on another computer
+  | "ssh://" `isPrefixOf` path = pure (SshRemote path)
   | otherwise = do
       rcloneRemotes <- getRcloneRemotes
       case break (== ':') path of
@@ -472,6 +479,7 @@ parseRemoteFile content =
   where
     parseTarget s
       | "local:" `isPrefixOf` s = Just (ParsedLocal (trim (drop 6 s)))
+      | "ssh://" `isPrefixOf` s = Just (ParsedCloud s)
       | otherwise = case break (== ':') s of
           (device, ':' : path) | not (null device) -> Just (ParsedDevice device (trim path))
           _ -> Just (ParsedCloud s)
@@ -501,7 +509,7 @@ data RemoteLayout = LayoutFull | LayoutBare | LayoutMetadata
   deriving (Show, Eq)
 
 -- | Read the remote type from .bit/remotes/<name>.
--- New format: "type: filesystem|device|cloud". Old format: inferred from "target:" line.
+-- New format: "type: filesystem|device|cloud|git|ssh". Old format: inferred from "target:" line.
 readRemoteType :: FilePath -> String -> IO (Maybe RemoteType)
 readRemoteType repoRoot name = do
   bitRoot <- resolveBitRoot repoRoot
@@ -518,6 +526,7 @@ readRemoteType repoRoot name = do
       Just "device"     -> pure (Just RemoteDevice)
       Just "cloud"      -> pure (Just RemoteCloud)
       Just "git"        -> pure (Just RemoteGit)
+      Just "ssh"        -> pure (Just RemoteSsh)
       _ -> -- Old format: infer from target line
         case getVal "target: " of
           Just t | "local:" `isPrefixOf` t -> pure (Just RemoteFilesystem)
@@ -571,6 +580,8 @@ writeRemoteFile repoRoot name remoteType mTarget mLayout = do
         RemoteDevice -> "type: device\ntarget: " ++ fromMaybe "" mTarget
         RemoteGit ->
           "type: git\ntarget: " ++ fromMaybe "" mTarget ++ "\nlayout: metadata"
+        RemoteSsh ->
+          "type: ssh\ntarget: " ++ fromMaybe "" mTarget ++ "\nlayout: full"
   -- Use atomic write for crash safety and Windows compatibility
   atomicWriteFile path (encodeUtf8 (T.pack content))
 

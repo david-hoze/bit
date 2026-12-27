@@ -5,6 +5,7 @@ module Bit.Core.Fetch
     ( fetch
     , cloudFetch
     , filesystemFetch
+    , fetchSshHistory
     , fetchRemoteBundle
     , fetchBundle
     , saveFetchedBundle
@@ -21,13 +22,15 @@ import System.Exit (ExitCode(..), exitWith)
 import qualified Bit.Git.Run as Git
 import qualified Bit.Rclone.Run as Transport
 import System.IO (stderr, hPutStrLn)
-import Bit.Remote (Remote, remoteName, remoteUrl, RemoteState(..), FetchResult(..), RemotePath(..))
+import Bit.Remote (Remote, remoteName, remoteUrl, remoteSsh, remoteAddress, RemoteState(..), FetchResult(..), RemotePath(..))
 import Bit.Types (BitM, BitEnv(..))
 import Control.Monad.Trans.Reader (asks)
 import Control.Monad.IO.Class (liftIO)
 import Bit.Config.Paths (fromCwdPath, bundleCwdPath, bundleForRemote, bundleGitRelPath, fromGitRelPath)
 import Bit.Core.Helpers (isFilesystemRemote, withRemote, safeRemove, checkFilesystemRemoteIsRepo)
 import System.Directory (copyFile, createDirectoryIfMissing)
+import qualified Bit.Core.Ssh as Ssh
+import Bit.Ssh.Target (SshTarget)
 
 -- ============================================================================
 -- Types
@@ -48,7 +51,10 @@ fetch :: BitM ()
 fetch = withRemote $ \remote -> do
     cwd <- asks envCwd
     isFs <- isFilesystemRemote remote
-    if isFs then liftIO $ filesystemFetch cwd remote else cloudFetch remote
+    case remoteSsh remote of
+        Just target -> liftIO $ reportFetch remote (fetchSshHistory remote target)
+        Nothing | isFs      -> liftIO $ filesystemFetch cwd remote
+                | otherwise -> cloudFetch remote
 
 -- | Fetch from a cloud remote (original flow, unchanged).
 cloudFetch :: Remote -> BitM ()
@@ -56,6 +62,20 @@ cloudFetch remote = do
     mb <- liftIO $ fetchRemoteBundle remote
     outcome <- liftIO $ saveFetchedBundle remote mb
     liftIO $ renderFetchOutcome remote outcome
+
+-- | Fetch the history of an SSH remote. Exits with a message if it can't be
+-- reached or has no repository.
+fetchSshHistory :: Remote -> SshTarget -> IO ()
+fetchSshHistory remote target = do
+    state <- Ssh.sshRemoteState remote target
+    case state of
+        StateValidBit -> Ssh.sshFetchHistory remote target
+        StateEmpty -> do
+            hPutStrLn stderr "Aborting: Remote is empty. Run 'bit push' first."
+            exitWith (ExitFailure 1)
+        _ -> do
+            hPutStrLn stderr $ "fatal: " ++ remoteAddress remote ++ " is not a bit repository."
+            exitWith (ExitFailure 1)
 
 -- | Fetch from a filesystem remote using named git remote.
 -- Returns a FetchOutcome and routes through renderFetchOutcome,
@@ -73,18 +93,19 @@ filesystemFetch _cwd remote = do
     Git.ensureSafeDirectory (remotePath </> ".bit" </> "index")
     void $ Git.addRemote name (remotePath </> ".bit" </> "index")
 
-    -- Read tracking ref before fetch
-    maybeOldHash <- Git.getRemoteTrackingHash name
+    reportFetch remote $ do
+        -- Native git fetch
+        (fetchCode, _fetchOut, fetchErr) <- Git.runGitWithOutput ["fetch", name]
+        when (fetchCode /= ExitSuccess) $ do
+            hPutStrLn stderr $ "Error fetching from remote: " ++ fetchErr
+            exitWith fetchCode
 
-    -- Native git fetch
-    (fetchCode, _fetchOut, fetchErr) <- Git.runGitWithOutput ["fetch", name]
-
-    when (fetchCode /= ExitSuccess) $ do
-        hPutStrLn stderr $ "Error fetching from remote: " ++ fetchErr
-        exitWith fetchCode
-
-    -- Read tracking ref after fetch
-    maybeNewHash <- Git.getRemoteTrackingHash name
+-- | Run a fetch and say what it did to the remote's tracking ref.
+reportFetch :: Remote -> IO () -> IO ()
+reportFetch remote doFetch = do
+    maybeOldHash <- Git.getRemoteTrackingHash (remoteName remote)
+    doFetch
+    maybeNewHash <- Git.getRemoteTrackingHash (remoteName remote)
 
     -- Determine outcome and render (silent when up-to-date)
     let outcome = case (maybeOldHash, maybeNewHash) of
@@ -242,7 +263,7 @@ renderFetchOutcome _remote (Updated { foOldHash = old, foNewHash = new }) = do
     putStrLn "Fetch complete."
 renderFetchOutcome remote (FetchedFirst newHash) = do
     putStrLn "Scanning remote..."
-    printFetchBanner (remoteUrl remote) (remoteName remote ++ "/main")
+    printFetchBanner (remoteAddress remote) (remoteName remote ++ "/main")
     putStrLn $ "Fetched: " ++ newHash
     putStrLn "Fetch complete."
 renderFetchOutcome _remote (FetchError err) = do

@@ -56,6 +56,18 @@ else
     done
 fi
 
+# ssh-remote.test runs an SSH server of its own
+if [ -z "$(PATH="$PATH:/usr/sbin" command -v sshd)" ]; then
+    KEPT=()
+    for f in "${TEST_FILES[@]}"; do
+        case "$f" in
+            *ssh-remote.test) echo "Skipping ssh-remote.test: there is no sshd here" ;;
+            *) KEPT+=("$f") ;;
+        esac
+    done
+    TEST_FILES=("${KEPT[@]}")
+fi
+
 # Run a single test, writing results to RESULTS_DIR
 run_one() {
     local test_file="$1"

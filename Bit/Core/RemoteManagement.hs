@@ -30,7 +30,8 @@ import Bit.Config.Paths (bundleForRemote, bundleCwdPath, fromCwdPath, BundleName
 import Bit.Types (BitM, BitEnv(..))
 import Control.Monad.Trans.Reader (asks)
 import Control.Monad.IO.Class (liftIO)
-import Bit.Remote (Remote, remoteUrl, displayRemote, resolveRemote)
+import Bit.Remote (Remote, remoteUrl, remoteAddress, displayRemote, resolveRemote)
+import Bit.Ssh.Target (parseSshUrl, sshIndexGitUrl, sshUrl)
 import qualified Bit.Core.Fetch as Fetch
 
 -- ============================================================================
@@ -52,6 +53,7 @@ addRemote name pathOrUrl bare metadataOnly = do
             Device.writeRemoteFile cwd name Device.RemoteGit (Just url) (Just Device.LayoutMetadata)
             void $ Git.addRemote name url
             putStrLn $ "Remote '" ++ name ++ "' added (" ++ url ++ ", metadata only)."
+        Device.SshRemote url -> addRemoteSsh cwd name url bare metadataOnly
         Device.CloudRemote url -> do
             let layout | metadataOnly = Device.LayoutMetadata
                        | bare         = Device.LayoutBare
@@ -68,6 +70,27 @@ addRemote name pathOrUrl bare metadataOnly = do
             when bare $ do
                 hPutStrLn stderr "warning: --bare is only valid for cloud remotes; ignoring."
             addRemoteFilesystem cwd name filePath metadataOnly
+
+-- | Add a bit repository on another computer. Doesn't connect to it.
+addRemoteSsh :: FilePath -> String -> String -> Bool -> Bool -> IO ()
+addRemoteSsh cwd name url bare metadataOnly = do
+    when bare $ do
+        hPutStrLn stderr "error: --bare is not valid for SSH remotes."
+        exitWith (ExitFailure 1)
+    case parseSshUrl url of
+        Left err -> do
+            hPutStrLn stderr $ "error: '" ++ url ++ "' is not a usable address: " ++ err ++ "."
+            hPutStrLn stderr "hint: ssh://user@host/path/to/folder, or ssh://user@host/~/folder for one in the home folder there"
+            exitWith (ExitFailure 1)
+        -- History only: a git repository like any other
+        Right _ | metadataOnly -> do
+            Device.writeRemoteFile cwd name Device.RemoteGit (Just url) (Just Device.LayoutMetadata)
+            void $ Git.addRemote name url
+            putStrLn $ "Remote '" ++ name ++ "' added (" ++ url ++ ", metadata only)."
+        Right target -> do
+            Device.writeRemoteFile cwd name Device.RemoteSsh (Just (sshUrl target)) (Just Device.LayoutFull)
+            void $ Git.addRemote name (sshIndexGitUrl target)
+            putStrLn $ "Remote '" ++ name ++ "' added (" ++ sshUrl target ++ ")."
 
 promptDeviceName :: FilePath -> FilePath -> Maybe String -> IO String
 promptDeviceName cwd _volRoot mLabel =
@@ -208,11 +231,12 @@ remoteShow mRemoteName = do
                 Just remote -> do
                     let isFs = maybe False Device.isFilesystemType mType
                     -- Spec format for single-remote show: cloud/git = Remote/Type/Target/Layout; filesystem = one-line then status
-                    if mType `elem` [Just Device.RemoteCloud, Just Device.RemoteGit]
+                    if mType `elem` [Just Device.RemoteCloud, Just Device.RemoteGit, Just Device.RemoteSsh]
                         then liftIO $ do
                             layout <- Device.readRemoteLayout cwd name
                             let typeStr = case mType of
                                     Just Device.RemoteGit -> "git"
+                                    Just Device.RemoteSsh -> "ssh"
                                     _                     -> "cloud"
                             let layoutStr = case layout of
                                     Device.LayoutBare     -> "bare"
@@ -220,7 +244,7 @@ remoteShow mRemoteName = do
                                     _                     -> "full"
                             putStrLn $ "  Remote: " ++ name
                             putStrLn $ "  Type: " ++ typeStr
-                            putStrLn $ "  Target: " ++ remoteUrl remote
+                            putStrLn $ "  Target: " ++ remoteAddress remote
                             putStrLn $ "  Layout: " ++ layoutStr
                             putStrLn ""
                         else liftIO $ do
@@ -228,9 +252,9 @@ remoteShow mRemoteName = do
                             putStrLn display
                             putStrLn ""
                     -- Show status: ref-based for filesystem/device/git, bundle-based for cloud
-                    let isGit = mType == Just Device.RemoteGit
+                    let isGit = mType `elem` [Just Device.RemoteGit, Just Device.RemoteSsh]
                     if isFs || isGit
-                        then liftIO $ showRefBasedRemoteStatus name (remoteUrl remote)
+                        then liftIO $ showRefBasedRemoteStatus name (remoteAddress remote)
                         else do
                             let fetchedPath = fromCwdPath (bundleCwdPath (bundleForRemote name))
                             hasBundle <- liftIO $ Dir.doesFileExist fetchedPath
@@ -276,6 +300,8 @@ formatRemoteDisplayByType :: FilePath -> String -> Maybe Device.RemoteType -> Re
 formatRemoteDisplayByType cwd name mType remote = case mType of
     Just Device.RemoteGit ->
         pure (name ++ " → " ++ remoteUrl remote ++ " (git, metadata only)")
+    Just Device.RemoteSsh ->
+        pure (name ++ " → " ++ remoteAddress remote ++ " (ssh)")
     Just Device.RemoteFilesystem -> do
         layout <- Device.readRemoteLayout cwd name
         case layout of
@@ -312,7 +338,7 @@ printRemoteShowBanner name url = do
     printRemoteUrls url
     putStrLn ""
 
--- | Show remote status using git tracking refs (for filesystem/device remotes).
+-- | Show remote status using git tracking refs (for filesystem/device/git/SSH remotes).
 -- No bundle needed — reads directly from refs/remotes/<name>/main.
 showRefBasedRemoteStatus :: String -> String -> IO ()
 showRefBasedRemoteStatus name url = do

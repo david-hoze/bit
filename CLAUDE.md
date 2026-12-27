@@ -31,11 +31,14 @@ Commands.hs → Core/*.hs ──→ Rclone/Sync.hs → Rclone/Run.hs → rclone 
                     │
                     ├──→ Scan/*.hs → Git/Run.hs, Rclone/Run.hs
                     │
+                    ├──→ Core/Ssh.hs → Ssh/Run.hs → ssh (only here!)
+                    │
                     └──→ Device/Identity.hs
 ```
 
 - **Bit/Git/Run.hs** — the ONLY place that calls `git`. Use `Git.runGitRaw`, `Git.runGitRawAt`, or `Git.runGitAt`.
 - **Bit/Rclone/Run.hs** — the ONLY place that calls `rclone`. Exposes `copyToRemote`, `copyFromRemote`, etc.
+- **Bit/Ssh/Run.hs** — the ONLY place that calls `ssh` itself, to run `bit receive-push` on the other computer.
 - **Bit/Core/*.hs** — all business logic. Never calls `readProcessWithExitCode` directly.
 - Push and pull use seam types (`PushSeam`, `PullSeam`) to share one code path across cloud and filesystem remotes — only the metadata transport differs.
 

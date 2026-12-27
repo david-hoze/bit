@@ -103,6 +103,8 @@ registerGitRemotes repoRoot indexDir = do
                 -- The actual cloud remote URL is lost on export; user must re-add.
                 if isBundlePath url
                     then void $ Git.runGitAt indexDir ["remote", "remove", name]
+                    else if "ssh://" `isPrefixOf` url && isBitIndexPath url
+                        then Device.writeRemoteFile repoRoot name Device.RemoteSsh (Just (stripBitIndex url)) (Just Device.LayoutFull)
                     else if isBitIndexPath url
                         -- .bit/index in URL = bit filesystem remote, not a plain git remote.
                         -- Recover the parent bit repo path and register as filesystem.

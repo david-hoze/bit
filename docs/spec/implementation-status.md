@@ -28,7 +28,10 @@
 | `RepairMode` | `Bit.Core.Verify` | PromptRepair, AutoRepair, NoRepair -- what verify does with issues |
 | `VerifyTarget` | `Bit.Core.Verify` | VerifyLocal or VerifyRemotePath Remote |
 | `DeviceInfo` | `Bit.Device.Identity` | UUID + storage type + optional hardware serial |
-| `RemoteType` | `Bit.Device.Identity` | RemoteFilesystem, RemoteDevice, RemoteCloud, RemoteGit |
+| `RemoteType` | `Bit.Device.Identity` | RemoteFilesystem, RemoteDevice, RemoteCloud, RemoteGit, RemoteSsh |
+| `SshTarget` | `Bit.Ssh.Target` | Parsed `ssh://` address, with its git and rclone spellings |
+| `Request`, `PushRequest`, `PlanItem` | `Bit.Ssh.Protocol` | What `bit receive-push` is asked, and its replies |
+| `PushOptions`, `EmptyRemotePolicy` | `Bit.Core.Push` | `--metadata-only`, and `--init` for a remote folder that is gone |
 | `RemoteLayout` | `Bit.Device.Identity` | LayoutFull, LayoutBare, LayoutMetadata |
 | `RemoteGitKind` | `Bit.Core.Push` | RemoteIsEmpty, RemoteIsPlainGit, RemoteIsBareGit, RemoteIsBitRepo -- filesystem metadata-only detection |
 | `BitMode` | `Bit.Core.Config` | ModeLite, ModeSolid |
@@ -48,6 +51,11 @@
 | `Bit/Core/Push.hs` | Push logic + PushSeam transport abstraction |
 | `Bit/Core/Pull.hs` | Pull + merge + conflict resolution |
 | `Bit/Core/Fetch.hs` | Fetch + remote state classification |
+| `Bit/Core/Ssh.hs` | SSH remotes, this side: state, fetch, file sync, finish, verify |
+| `Bit/Core/Receive.hs` | SSH remotes, the other side: `bit receive-push` |
+| `Bit/Ssh/Target.hs` | `ssh://` address parsing |
+| `Bit/Ssh/Run.hs` | The only place that runs `ssh` itself |
+| `Bit/Ssh/Protocol.hs` | Requests and replies of `bit receive-push` |
 | `Bit/Core/Helpers.hs` | Shared types (PullMode, PullOptions) + utility functions |
 | `Bit/Core/RemoteManagement.hs` | Remote add/show, device-name prompting, `--bare` layout flag |
 | `Bit/Core/Config.hs` | `bit config` command: get/set/list for `.bit/config`; per-key validation |

@@ -4,7 +4,9 @@ module Bit.Remote
   , remoteName      -- only the name is public
   , remoteUrl       -- for Transport only (should import from Internal)
   , remoteFilePath  -- typed accessor for filesystem remote paths
-  , displayRemote   -- for user-facing messages
+  , remoteAddress   -- where it is, for user-facing messages
+  , remoteSsh       -- the other computer, for an SSH remote
+  , displayRemote   -- name and address, for user-facing messages
   , resolveRemote
   , getDefaultRemote
   , getUpstreamRemote
@@ -17,11 +19,15 @@ import qualified Bit.Git.Run as Git
 import qualified Bit.Device.Identity as Device
 import Data.List (isSuffixOf)
 import Bit.Path (RemotePath(..))
+import Bit.Ssh.Run (sshOptions)
+import Bit.Ssh.Target (SshTarget, parseSshUrl, sshRcloneAddress, sshUrl)
+import System.IO (hPutStrLn, stderr)
 
 -- | A resolved remote. Bit.hs works with this; only Transport sees the url.
 data Remote = Remote
   { _remoteName :: String    -- "origin", "backup", "nas", etc.
   , _remoteUrl  :: String    -- Resolved URL/path for Transport (e.g. "gdrive:Projects/foo", "/mnt/usb/backup")
+  , _remoteSsh  :: Maybe SshTarget  -- Set for an SSH remote; _remoteUrl is then only rclone's address
   } deriving (Show, Eq)
 
 -- | Get the remote name
@@ -34,7 +40,16 @@ remoteUrl = _remoteUrl
 
 -- | For user-facing display only. Never use this to construct paths.
 displayRemote :: Remote -> String
-displayRemote r = _remoteName r ++ " (" ++ _remoteUrl r ++ ")"
+displayRemote r = _remoteName r ++ " (" ++ remoteAddress r ++ ")"
+
+-- | For user-facing display only: the address as the user writes it.
+remoteAddress :: Remote -> String
+remoteAddress r = maybe (_remoteUrl r) sshUrl (_remoteSsh r)
+
+-- | The other computer, if this is an SSH remote. Such a remote has no local
+-- path, and git reaches it at another address than rclone does.
+remoteSsh :: Remote -> Maybe SshTarget
+remoteSsh = _remoteSsh
 
 -- | Typed accessor for filesystem remote paths.
 -- Use this instead of 'remoteUrl' when constructing filesystem paths
@@ -44,12 +59,13 @@ remoteFilePath = RemotePath . _remoteUrl
 
 -- | Smart constructor
 mkRemote :: String -> String -> Remote
-mkRemote = Remote
+mkRemote name url = Remote name url Nothing
 
 -- | Resolve a remote name to a Remote. Dispatches on RemoteType:
 --   Filesystem: reads URL from git config, strips .bit/index suffix
 --   Device:     resolves device UUID to mount path
 --   Cloud:      reads target from remote file (rclone URL)
+--   Ssh:        reads target from remote file (ssh:// address)
 --   Nothing:    backward compat fallback
 resolveRemote :: FilePath -> String -> IO (Maybe Remote)
 resolveRemote cwd name = do
@@ -63,6 +79,7 @@ resolveRemote cwd name = do
         Just Device.RemoteDevice     -> resolveDeviceRemote cwd name
         Just Device.RemoteCloud      -> resolveCloudRemote cwd name
         Just Device.RemoteGit        -> resolveGitRemote cwd name
+        Just Device.RemoteSsh        -> resolveSshRemote cwd name
         Nothing                      -> resolveOldFormat cwd name
 
 -- | Filesystem remote: URL is in git config, strip .bit/index suffix to get base path.
@@ -103,6 +120,20 @@ resolveGitRemote _cwd name = do
     mUrl <- Git.getRemoteUrl name
     case mUrl of
         Just url | not (null url) -> pure (Just (mkRemote name url))
+        _ -> pure Nothing
+
+-- | SSH remote: read the address from file, and derive the one for rclone.
+resolveSshRemote :: FilePath -> String -> IO (Maybe Remote)
+resolveSshRemote cwd name = do
+    mTarget <- Device.readRemoteFile cwd name
+    case mTarget of
+        Just (Device.TargetCloud url) -> case parseSshUrl url of
+            Right target -> do
+                options <- sshOptions
+                pure (Just (Remote name (sshRcloneAddress options target) (Just target)))
+            Left err -> do
+                hPutStrLn stderr $ "error: The address of remote '" ++ name ++ "' is not usable: " ++ err
+                pure Nothing
         _ -> pure Nothing
 
 -- | Backward compat: try remote file, then git config.

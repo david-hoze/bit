@@ -34,12 +34,13 @@ import Bit.CDC.Reassemble (reassembleFile)
 import Data.List (isPrefixOf)
 import Bit.Utils (toPosix)
 import Bit.Domain.Plan (RcloneAction(..), resolveSwaps)
-import Bit.Remote (Remote, remoteName, remoteUrl)
+import Bit.Remote (Remote, remoteName, remoteUrl, remoteSsh)
 import qualified Bit.Device.Identity as Device
 import Bit.Types (BitM, BitEnv(..), Path(..), unPath)
 import Control.Monad.Trans.Reader (asks)
 import Control.Monad.IO.Class (liftIO)
 import qualified Bit.Rclone.Progress as CopyProgress
+import Bit.Core.Ssh (sshCopyFlags)
 -- Strict IO imports to avoid Windows file locking issues
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
@@ -202,7 +203,9 @@ classifyAndSync remoteRoot cwd layout mRemote filePaths = do
             _ -> do
                 progress <- CopyProgress.newSyncProgress (length binaryPaths)
                 CopyProgress.withSyncProgressReporter progress $
-                    CopyProgress.rcloneCopyFiles remoteRoot cwd binaryPaths progress
+                    CopyProgress.rcloneCopyFilesWithFlags copyFlags remoteRoot cwd binaryPaths progress
+  where
+    copyFlags = maybe [] (const sshCopyFlags) (mRemote >>= remoteSsh)
 
 -- ============================================================================
 -- Unified sync operations (work for both cloud and filesystem remotes)
